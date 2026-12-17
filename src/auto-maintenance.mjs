@@ -321,17 +321,40 @@ export async function kick(c, opts = {}) {
 
 let scheduled = false
 
-/** 插件加载时的初始化：延迟检查更新（不阻塞 config / 登录） */
-export function initAutoMaintenance(c) {
-  if (scheduled) return
-  if (String(process.env.MAGPIE_OFFICEACE_NO_AUTO_UPDATE || "") === "1") return
+/**
+ * 插件加载时的初始化：延迟检查更新（不阻塞 config / 登录）。
+ *
+ * 自动更新会 spawn `magpie plugin update`（外部写动作），因此默认关闭：
+ * 只有显式 `opts.enabled === true` 或环境变量 `MAGPIE_OFFICEACE_AUTO_UPDATE=1`
+ * 才开启；`MAGPIE_OFFICEACE_NO_AUTO_UPDATE=1` 仍然强制关闭。
+ */
+export function initAutoMaintenance(c, opts = {}) {
+  const envOn = String(process.env.MAGPIE_OFFICEACE_AUTO_UPDATE || "") === "1"
+  if (opts.enabled !== true && !envOn) return { skipped: "disabled" }
+  if (String(process.env.MAGPIE_OFFICEACE_NO_AUTO_UPDATE || "") === "1") return { skipped: "disabled" }
+  if (scheduled) return { skipped: "scheduled" }
   scheduled = true
   try {
+    const delayMs = Number.isFinite(opts.delayMs) && opts.delayMs >= 0 ? opts.delayMs : 20_000
     const t = setTimeout(() => {
       kick(c).catch(() => {})
-    }, 20_000)
+    }, delayMs)
     t.unref?.()
-  } catch {}
+    return { scheduled: true }
+  } catch (e) {
+    scheduled = false
+    return { skipped: "error", error: String(e?.message ?? e) }
+  }
+}
+
+/** 当前进程是否已经排上自动更新（测试 / doctor 用）。 */
+export function isAutoMaintenanceScheduled() {
+  return scheduled
+}
+
+/** 测试用：清掉进程内已排期标记（不会取消已排的 timer，timer 自身 unref）。 */
+export function resetAutoMaintenanceForTest() {
+  scheduled = false
 }
 
 export const _internal = {
@@ -343,4 +366,6 @@ export const _internal = {
   takeLock,
   releaseLock,
   updateLockPath,
+  isAutoMaintenanceScheduled,
+  resetAutoMaintenanceForTest,
 }

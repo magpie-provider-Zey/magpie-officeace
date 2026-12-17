@@ -50,6 +50,7 @@ import path from "node:path"
 
 // 出站 UA 的唯一来源（officeace 与 codearts 共用一条），见 ../constants.mjs 的注释。
 import { UA } from "../constants.mjs"
+import { redactSummary, redactText } from "../redact.mjs"
 import { confirmInviteByCode, ensureInviteCode, noteAccount, resolveInviteCode, syncAccounts } from "./invite.mjs"
 
 const PROVIDER = "codearts"
@@ -192,6 +193,16 @@ const FALLBACK_HEADER = "x-magpie-fallback"
 const ACCOUNT_MAX_INFLIGHT = 3
 const SESSION_RETRY_DELAYS_MS = [2_000, 4_000, 6_000, 8_000, 10_000] // the last repeats
 const SESSION_RETRY_BUDGET_MS = 150_000
+// SSE timeouts replace any hard wall-clock cap on a stream: wait at most this
+// long for the response headers/first byte, then at most this long between
+// chunks. A slow answer is fine; a dead connection is not.
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 60_000
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000
+// How long an account's model catalog read is reused before asking again.
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000
+// A 429 cooldown never blocks an account longer than this (ms).
+const COOLDOWN_MAX_MS = 30 * 60 * 1000
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 30_000
 // A body nobody drains must not hold an in-flight permit forever.
 const PERMIT_MAX_HOLD_MS = 15 * 60 * 1000
 // How much of a 200 body to read while looking for an embedded error.
@@ -359,6 +370,30 @@ function creditRateOf(credit) {
 // answers anything else `InferHub.002002009.404`, inside a 200 when streaming.
 function upstreamModelId(id) {
   return typeof id === "string" && id.startsWith(`${PROVIDER}/`) ? id.slice(PROVIDER.length + 1) : id
+}
+
+/**
+ * The `model` a chat response may echo: rewrite only a known/request-equivalent
+ * value to the model the caller asked for; an unknown or genuinely swapped
+ * upstream value is passed through untouched so magpie's swapped detection
+ * still sees a real change.
+ */
+function echoedModelOf(upstreamModel, requestedModel) {
+  if (typeof upstreamModel !== "string" || typeof requestedModel !== "string") return null
+  const got = upstreamModel.trim()
+  const requested = requestedModel.trim()
+  if (!got || !requested) return null
+  const bare = upstreamModelId(requested)
+  if (got === requested || got === bare) return requested
+  const lower = got.toLowerCase()
+  for (const m of CATALOG) {
+    const id = String(m.id ?? "").toLowerCase()
+    const name = String(m.name ?? "").toLowerCase()
+    if (lower !== id && lower !== name) continue
+    if (bare.toLowerCase() === id || bare.toLowerCase() === name) return requested
+  }
+  if (prettify(bare).toLowerCase() === lower) return requested
+  return null
 }
 
 // ---- WebCrypto primitives --------------------------------------------------
@@ -1632,7 +1667,7 @@ function fixDsmlInStream(stream, fix) {
     }
     if (!touched) return line
     // Re-serialised only when something changed: every other line stays byte for byte.
-    return "data: " + JSON.stringify(ev)
+    return "data: " + JSON.stringify(ev) + (line.endsWith("\r") ? "\r" : "")
   }
   return stream.pipeThrough(
     new TransformStream({
@@ -1720,18 +1755,305 @@ function snapshotToDeltaStream(stream) {
   })
 }
 
-/** The JSON payloads of an SSE body, in arrival order, `[DONE]` skipped. */
+/** The JSON payloads of an SSE body, in arrival order, `[DONE]` skipped. Multi-line `data:` joined. */
 function parseSseEvents(text) {
   const events = []
-  for (const line of String(text).split(/\r?\n/)) {
-    const s = line.trim()
-    if (!s.startsWith("data:")) continue
-    const payload = s.slice(5).trim()
-    if (!payload || payload === "[DONE]") continue
+  let dataLines = []
+  const flush = () => {
+    if (dataLines.length === 0) return
+    const payload = dataLines.join("\n").trim()
+    dataLines = []
+    if (!payload || payload === "[DONE]") return
     const parsed = safeJson(payload)
     if (parsed) events.push(parsed)
   }
+  for (const line of String(text).split(/\r?\n/)) {
+    const s = line.replace(/\r$/, "").trimEnd()
+    if (s === "") {
+      flush()
+      continue
+    }
+    if (s.startsWith(":")) continue
+    if (!s.startsWith("data:")) continue
+    const value = s.slice(5)
+    dataLines.push(value.startsWith(" ") ? value.slice(1) : value)
+  }
+  flush()
   return events
+}
+
+/**
+ * Rewrite a response event in place: echo model only when the upstream value is
+ * a known/request-equivalent label; double-write reasoning_content <-> reasoning.
+ * Returns true when anything changed (so the caller re-serialises that event).
+ */
+function normalizeEvent(ev, requestedModel) {
+  let changed = false
+  if (ev && typeof ev === "object" && typeof ev.model === "string") {
+    const echo = echoedModelOf(ev.model, requestedModel)
+    if (echo !== null && echo !== ev.model) {
+      ev.model = echo
+      changed = true
+    }
+  }
+  for (const choice of Array.isArray(ev?.choices) ? ev.choices : []) {
+    if (doubleWriteReasoning(choice?.delta)) changed = true
+    if (doubleWriteReasoning(choice?.message)) changed = true
+  }
+  return changed
+}
+
+/** Copy a non-empty reasoning field onto both `reasoning_content` and `reasoning`. */
+function doubleWriteReasoning(obj) {
+  if (!obj || typeof obj !== "object") return false
+  const value = typeof obj.reasoning_content === "string" && obj.reasoning_content.length > 0
+    ? obj.reasoning_content
+    : typeof obj.reasoning === "string" && obj.reasoning.length > 0
+      ? obj.reasoning
+      : undefined
+  if (value === undefined) return false
+  let changed = false
+  if (obj.reasoning_content !== value) {
+    obj.reasoning_content = value
+    changed = true
+  }
+  if (obj.reasoning !== value) {
+    obj.reasoning = value
+    changed = true
+  }
+  return changed
+}
+
+/** A folded completion: echo model + reasoning double-write. Returns true when changed. */
+function normalizeCompletion(completion, requestedModel) {
+  if (!completion || typeof completion !== "object") return false
+  let changed = false
+  if (typeof completion.model === "string") {
+    const echo = echoedModelOf(completion.model, requestedModel)
+    if (echo !== null && echo !== completion.model) {
+      completion.model = echo
+      changed = true
+    }
+  }
+  for (const choice of Array.isArray(completion.choices) ? completion.choices : []) {
+    if (doubleWriteReasoning(choice?.message)) changed = true
+  }
+  return changed
+}
+
+/**
+ * An SSE stream normaliser, line-by-line across chunks:
+ * - preserves LF / CRLF / blank lines byte-for-byte for untouched events;
+ * - joins multi-line `data:` fields per SSE spec before parsing, re-emits one line;
+ * - stops reading and cancels upstream as soon as `[DONE]` is complete;
+ * - appends `data: [DONE]` when the upstream ends without one;
+ * - applies the echo-model rule and reasoning double-write to each JSON event.
+ */
+function normalizeSseStream(stream, requestedModel = null) {
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const reader = stream.getReader()
+  let pending = ""
+  let eventLines = []
+  let sawData = false
+  let sawDone = false
+  let sawCR = false
+  let separated = true
+  let finished = false
+  const cancelUpstream = () => {
+    if (finished) return
+    finished = true
+    void reader.cancel().catch(() => {})
+  }
+  const flushEvent = (controller) => {
+    if (eventLines.length === 0) return
+    const lines = eventLines
+    eventLines = []
+    const dataLines = []
+    for (const raw of lines) {
+      const content = raw.endsWith("\r") ? raw.slice(0, -1) : raw
+      if (content.startsWith("data:")) {
+        const value = content.slice(5)
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value)
+      }
+    }
+    const emitRaw = () => {
+      for (const raw of lines) controller.enqueue(enc.encode(raw + "\n"))
+      separated = false
+    }
+    if (dataLines.length === 0) {
+      emitRaw()
+      return
+    }
+    sawData = true
+    const joined = dataLines.join("\n").trim()
+    if (joined === "[DONE]") {
+      emitRaw()
+      sawDone = true
+      return
+    }
+    let ev = null
+    try {
+      ev = JSON.parse(joined)
+    } catch {}
+    if (!ev || typeof ev !== "object") {
+      emitRaw()
+      return
+    }
+    const changed = normalizeEvent(ev, requestedModel)
+    if (!changed && dataLines.length === 1) {
+      emitRaw()
+      return
+    }
+    const cr = lines[0].endsWith("\r") ? "\r" : ""
+    controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}${cr}\n`))
+    separated = false
+  }
+  const body = new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        if (finished) {
+          controller.close()
+          return
+        }
+        let idx
+        let advanced = false
+        while ((idx = pending.indexOf("\n")) >= 0) {
+          const raw = pending.slice(0, idx)
+          pending = pending.slice(idx + 1)
+          if (raw.endsWith("\r")) sawCR = true
+          if (raw === "" || raw === "\r") {
+            flushEvent(controller)
+            controller.enqueue(enc.encode(raw + "\n"))
+            separated = true
+            if (sawDone) {
+              cancelUpstream()
+              controller.close()
+              return
+            }
+          } else {
+            eventLines.push(raw)
+            separated = false
+          }
+          advanced = true
+        }
+        if (advanced) return
+        const { done, value } = await reader.read()
+        if (done) {
+          finished = true
+          pending += dec.decode()
+          if (pending) {
+            eventLines.push(pending)
+            pending = ""
+          }
+          flushEvent(controller)
+          if (!sawDone && sawData) {
+            const eol = sawCR ? "\r\n" : "\n"
+            controller.enqueue(enc.encode(`${separated ? "" : eol}data: [DONE]${eol}${eol}`))
+            separated = true
+          }
+          controller.close()
+          return
+        }
+        pending += dec.decode(value, { stream: true })
+      }
+    },
+    cancel(reason) {
+      if (finished) return
+      finished = true
+      return reader.cancel(reason)
+    },
+  })
+  return body
+}
+
+/** Wrap a response body so a stalled upstream errors out after `ms` without new bytes. */
+function withIdleTimeoutResponse(res, ms) {
+  if (!res || !res.body || !Number.isFinite(ms) || ms <= 0) return res
+  const reader = res.body.getReader()
+  let timer = null
+  let closed = false
+  const clear = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+  const armed = (controller) => {
+    clear()
+    timer = setTimeout(() => {
+      const err = timeoutError("stream_idle_timeout", `上游流在 ${Math.round(ms / 1000)} 秒内没有新数据（空闲超时）`, HINT_TIMEOUT)
+      clear()
+      closed = true
+      void reader.cancel(err).catch(() => {})
+      try { controller.error(err) } catch {}
+    }, ms)
+    timer.unref?.()
+  }
+  const body = new ReadableStream({
+    async pull(controller) {
+      armed(controller)
+      try {
+        const { done, value } = await reader.read()
+        clear()
+        if (done) {
+          closed = true
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (e) {
+        clear()
+        closed = true
+        controller.error(e)
+      }
+    },
+    cancel(reason) {
+      clear()
+      if (closed) return
+      closed = true
+      return reader.cancel(reason)
+    },
+  })
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers })
+}
+
+/** Race a fetch against the first-byte timeout; the caller's abort stays an AbortError. */
+function fetchWithFirstByteTimeout(fetchImpl, url, init, { timeoutMs, signal } = {}) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return fetchImpl(url, init)
+  if (signal?.aborted) return Promise.reject(abortError(signal))
+  const ctl = new AbortController()
+  let timer = null
+  let timedOut = false
+  let onAbort = null
+  const timeout = () => timeoutError("first_byte_timeout", `上游在 ${Math.round(timeoutMs / 1000)} 秒内没有返回响应（首包超时）`, HINT_TIMEOUT)
+  const promise = new Promise((resolve, reject) => {
+    onAbort = () => {
+      try { ctl.abort(signal.reason) } catch {}
+      reject(abortError(signal))
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+    timer = setTimeout(() => {
+      timedOut = true
+      const err = timeout()
+      try { ctl.abort(err) } catch {}
+      reject(err)
+    }, timeoutMs)
+    timer.unref?.()
+    Promise.resolve()
+      .then(() => fetchImpl(url, { ...init, signal: ctl.signal }))
+      .then(resolve, reject)
+  })
+  return promise
+    .catch((e) => {
+      if (signal?.aborted) throw abortError(signal)
+      if (timedOut || e?.name === "TimeoutError") throw isTimeoutError(e) ? e : timeout()
+      throw e
+    })
+    .finally(() => {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+    })
 }
 
 /** The error code an answer carries (`TM.00001041`, `InferHub.4291.200`, …), or "". */
@@ -1802,6 +2124,116 @@ function isRateLimitCode(code) {
   return /4291|8111\d|(^|\.)429(\.|$)/.test(String(code ?? ""))
 }
 
+// ---- 错误分类、中文提示与 Retry-After -------------------------------------
+
+const HINT_402 = "上游返回 402（额度/余额不足）：请检查账号积分、套餐或余额是否还有余量；插件不代扣费，稍后或换账号再试。"
+const HINT_403_RISK = "上游风控拦截（403）：请稍后重试、降低并发或更换网络出口；这不是登录失效。"
+const HINT_403_CONTENT = "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。"
+const HINT_403_PERMISSION = "上游权限不足（403）：当前账号无权使用该模型或接口，请确认已开通并授权。"
+const HINT_404 = "上游返回 404：模型名不对，或该模型不在当前账号的套餐里。"
+const HINT_429 = "上游限流（429）：已按 Retry-After 记录账号冷却，冷却期内请求不会再发往上游。"
+const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策略切换账号或模型。"
+const HINT_TIMEOUT = "上游响应超时：已停止等待，请稍后重试。"
+const HINT_ABORT = "请求已被客户端中止（用户取消或超时信号），未重试。"
+const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
+const HINT_COOLDOWN = "账号处于限流冷却中：冷却期内不发往上游，请等 Retry-After 后再试。"
+
+const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
+const RISK_403_PATTERN = /风控|risk[\s_-]?control|risk\s*block|TM\.00000001|账号.{0,6}(异常|受限|风险)|blacklist|黑名单|访问受限/i
+const CONTENT_403_PATTERN = /内容|content[\s_-]?filter|审核|sensitive|违规|敏感词|inappropriate|policy|safety|moderation|content_policy|prompt/i
+
+/** Classify a 403 into risk / content-filter / permission, with a Chinese hint. */
+function classifyForbidden(code, text = "") {
+  const body = `${code ?? ""} ${text ?? ""}`
+  if (RISK_403_PATTERN.test(body)) return { category: "risk_control", hint: HINT_403_RISK }
+  if (CONTENT_403_PATTERN.test(body)) return { category: "content_filtered", hint: HINT_403_CONTENT }
+  return { category: "permission_denied", hint: HINT_403_PERMISSION }
+}
+
+/** The category + Chinese hint for a failed upstream answer, or null when none applies. */
+function hintForFailure(status, { code = "", text = "", error = null } = {}) {
+  const body = `${code ?? ""} ${text ?? ""}`
+  if (CAPTCHA_PATTERN.test(body)) return { category: "captcha_required", hint: HINT_CAPTCHA }
+  if (error && isTimeoutError(error)) return { category: "timeout", hint: error.hint || HINT_TIMEOUT }
+  if (error && (error.name === "AbortError" || /abort/i.test(String(error.name ?? "")))) {
+    return { category: "aborted", hint: error.hint || HINT_ABORT }
+  }
+  if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
+  if (status === 403) return classifyForbidden(code, text)
+  if (status === 404) return { category: "model_unavailable", hint: HINT_404 }
+  if (status === 429) return { category: "rate_limited", hint: HINT_429 }
+  if (status >= 500) return { category: "upstream_error", hint: HINT_5XX }
+  return null
+}
+
+/** ASCII-safe hint headers: the hint itself is percent-encoded UTF-8. */
+function hintHeaders(category, hint) {
+  return {
+    ...(category ? { "x-magpie-error-category": category } : {}),
+    ...(hint ? { "x-magpie-error-hint": encodeURIComponent(hint) } : {}),
+  }
+}
+
+function withHintMessage(message, hint) {
+  const said = String(message ?? "")
+  if (!hint || said.includes(hint)) return said
+  return said ? `${said}（${hint}）` : hint
+}
+
+/** `Retry-After` as milliseconds: delta-seconds or an HTTP-date. Undefined when unreadable. */
+function retryAfterMsOf(value, now = Date.now()) {
+  if (value === null || value === undefined) return undefined
+  const raw = String(value).trim()
+  if (!raw) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw)
+    return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 1000) : undefined
+  }
+  const at = Date.parse(raw)
+  if (Number.isNaN(at)) return undefined
+  return Math.max(0, at - now)
+}
+
+function parseRetryAfterHeader(headers, now = Date.now()) {
+  if (!headers || typeof headers.get !== "function") return undefined
+  return retryAfterMsOf(headers.get("retry-after"), now)
+}
+
+/** A stream/upstream timeout error carrying its category and Chinese hint. */
+function timeoutError(code, message, hint = HINT_TIMEOUT) {
+  const err = new Error(message)
+  err.name = "TimeoutError"
+  err.code = code
+  err.category = "timeout"
+  err.hint = hint
+  return err
+}
+
+function isTimeoutError(error) {
+  return Boolean(error) && (
+    error.name === "TimeoutError" ||
+    error.code === "first_byte_timeout" ||
+    error.code === "stream_idle_timeout"
+  )
+}
+
+function timeoutResponse(error) {
+  const hint = error?.hint || HINT_TIMEOUT
+  const message = error?.message || HINT_TIMEOUT
+  return errorResponse(504, error?.code || "upstream_timeout", message, hintHeaders("timeout", hint))
+}
+
+/** A 429 while the account is still cooling down: answered 429, never sent upstream. */
+function cooldownBlockedResponse(state, now = Date.now()) {
+  const until = num(state?.cooldownUntil)
+  if (!(until > now)) return null
+  const secs = Math.max(1, Math.ceil((until - now) / 1000))
+  return errorResponse(429, "account_cooldown", `账号处于限流冷却中，请 ${secs} 秒后再试（冷却期内请求未发往上游）`, {
+    "retry-after": String(secs),
+    ...hintHeaders("rate_limited", HINT_COOLDOWN),
+  })
+}
+
 /**
  * The refusal `/api/v1` answers for a chat parameter it won't take, in its own
  * words: one code, `InferHub.001001005.400`, covers a range, a missing field
@@ -1858,6 +2290,7 @@ function eventHasContent(event) {
   const delta = asRecord(choice.delta)
   if (typeof delta.content === "string" && delta.content) return true
   if (typeof delta.reasoning_content === "string" && delta.reasoning_content) return true
+  if (typeof delta.reasoning === "string" && delta.reasoning) return true
   return Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0
 }
 
@@ -1943,7 +2376,7 @@ function replayBody(head, release) {
 }
 
 /** Fold streamed `choices[].delta` chunks into one OpenAI completion object. */
-function completionFromChunks(events) {
+function completionFromChunks(events, requestedModel = null) {
   const first = events[0] ?? {}
   const content = []
   const reasoning = []
@@ -1971,7 +2404,12 @@ function completionFromChunks(events) {
     }
     const delta = asRecord(choice.delta)
     if (typeof delta.content === "string") content.push(delta.content)
-    if (typeof delta.reasoning_content === "string") reasoning.push(delta.reasoning_content)
+    const reason = typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0
+      ? delta.reasoning_content
+      : typeof delta.reasoning === "string" && delta.reasoning.length > 0
+        ? delta.reasoning
+        : ""
+    if (reason) reasoning.push(reason)
     for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
       const slot = (toolCalls[num(call.index)] ??= { id: "", type: "function", function: { name: "", arguments: "" } })
       if (typeof call.id === "string" && call.id) slot.id = call.id
@@ -1980,13 +2418,19 @@ function completionFromChunks(events) {
       if (typeof call.function?.arguments === "string") slot.function.arguments += call.function.arguments
     }
   }
+  const echo = echoedModelOf(model, requestedModel)
+  if (echo !== null) model = echo
   const message = {
     role: "assistant",
     // The snapshot shape wins when the gateway sent it; the `delta` shape is
     // what every other answer (and every other provider) still folds by.
     content: snapshots.size ? [...snapshots.values()].map((r) => r.parts.join("")).join("") : content.join(""),
   }
-  if (reasoning.length > 0) message.reasoning_content = reasoning.join("")
+  if (reasoning.length > 0) {
+    const text = reasoning.join("")
+    message.reasoning_content = text
+    message.reasoning = text
+  }
   const calls = toolCalls.filter(Boolean)
   if (calls.length > 0) message.tool_calls = calls
   return {
@@ -2000,7 +2444,7 @@ function completionFromChunks(events) {
 }
 
 /** Answer a caller that asked for JSON: read the whole stream, fold it. */
-async function foldAnswer(res, head, names = null, fix = null) {
+async function foldAnswer(res, head, names = null, fix = null, requestedModel = null) {
   let text = head.text
   if (head.reader) {
     for (;;) {
@@ -2014,22 +2458,26 @@ async function foldAnswer(res, head, names = null, fix = null) {
   headers.set("content-type", "application/json")
   const events = parseSseEvents(text)
   if (events.some((ev) => Array.isArray(ev.choices) && ev.choices.length > 0)) {
-    const folded = fixDsmlCompletion(completionFromChunks(events), fix)
+    const folded = fixDsmlCompletion(completionFromChunks(events, requestedModel), fix)
     return new Response(JSON.stringify(restoreToolNames(folded, names)), { status: res.status, statusText: res.statusText, headers })
   }
   // The gateway answered JSON after all, or nothing at all.
   const whole = safeJson(text)
   if (Array.isArray(whole?.choices)) {
-    const body = names || fix ? JSON.stringify(restoreToolNames(fixDsmlCompletion(whole, fix), names)) : text
+    const normalized = normalizeCompletion(whole, requestedModel)
+    const body = names || fix || normalized ? JSON.stringify(restoreToolNames(fixDsmlCompletion(whole, fix), names)) : text
     return new Response(body, { status: res.status, statusText: res.statusText, headers })
   }
   const code = errorCodeOf(text)
-  return errorResponse(code ? embeddedErrorStatus(code, text) : 502, code, firstOf(errorMessageOf(text), "the gateway returned an empty answer"))
+  const status = code ? embeddedErrorStatus(code, text) : 502
+  const info = hintForFailure(status, { code, text })
+  const message = redactText(firstOf(errorMessageOf(text), "the gateway returned an empty answer"))
+  return errorResponse(status, code, message, info ? hintHeaders(info.category, info.hint) : {})
 }
 
 /** An OpenAI-shaped error carrying the vendor's code and words (magpie adds the provider name). */
 function errorResponse(status, code, message, extraHeaders = {}) {
-  const said = String(message ?? "")
+  const said = redactText(String(message ?? ""))
   // The gateway usually writes its code in its own words already (`… (InferHub.001001005.400)`): don't say it twice.
   const suffix = code && !said.includes(code) ? ` (${code})` : ""
   return new Response(
@@ -2040,7 +2488,7 @@ function errorResponse(status, code, message, extraHeaders = {}) {
 
 /** A 401 magpie reads as "this sign-in is gone": it marks it and fails over. */
 function signInExpiredResponse(text) {
-  const body = text || JSON.stringify({ error: { message: "the sign-in expired; sign in again", type: "authentication_error" } })
+  const body = (text && redactText(text)) || JSON.stringify({ error: { message: "the sign-in expired; sign in again", type: "authentication_error" } })
   return new Response(body, { status: 401, headers: { "content-type": "application/json", "X-Magpie-Sign-In": "expired" } })
 }
 
@@ -2051,14 +2499,14 @@ function signInExpiredResponse(text) {
  */
 function unrenewedResponse(context, text) {
   if (context.signInDead?.()) return signInExpiredResponse(text)
-  return errorResponse(503, errorCodeOf(text), "临时凭据已过期，续期暂时失败，请稍后再试", { "X-Magpie-Sign-In": "kept" })
+  return errorResponse(503, errorCodeOf(text), "临时凭据已过期，续期暂时失败，请稍后再试", { "X-Magpie-Sign-In": "kept", ...hintHeaders("upstream_error", HINT_5XX) })
 }
 
-/** Rebuild a response whose body was read, keeping the vendor's answer. */
+/** Rebuild a response whose body was read, keeping the vendor's answer (redacted). */
 function rebuildResponse(res, text, extraHeaders = {}) {
   const headers = streamHeaders(res.headers)
   for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v)
-  return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  return new Response(redactText(text), { status: res.status, statusText: res.statusText, headers })
 }
 
 // ---- the account's session budget ------------------------------------------
@@ -2111,7 +2559,11 @@ function createConcurrencyGate(limit) {
 }
 
 function abortError(signal) {
-  return signal?.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError")
+  const err = signal?.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError")
+  if (err && typeof err === "object" && err.hint === undefined) {
+    try { err.hint = HINT_ABORT } catch {}
+  }
+  return err
 }
 
 /** Sleep, but give up as soon as the caller aborts the request. */
@@ -2327,7 +2779,7 @@ async function signedFetch(cred, input, init, context) {
     headers.set("x-ot-span-id", randomHex(8))
     headers.set("x-snap-traceid", randomHex(16))
     headers.set("lang", "en")
-    return context.fetcher(url, {
+    const requestInit = {
       ...init,
       method,
       headers,
@@ -2335,6 +2787,11 @@ async function signedFetch(cred, input, init, context) {
       ...(signal ? { signal } : {}),
       // After the caller's init, so no caller turns it back on.
       redirect: "error",
+    }
+    if (!chat) return context.fetcher(url, requestInit)
+    return fetchWithFirstByteTimeout(context.fetcher, url, requestInit, {
+      timeoutMs: context.firstByteTimeoutMs,
+      signal,
     })
   }
 
@@ -2350,21 +2807,34 @@ async function signedFetch(cred, input, init, context) {
     return withSignInMark(await send())
   }
 
+  const clock = context.now ?? Date.now
+  const cooling = cooldownBlockedResponse(context.state, clock())
+  if (cooling) return cooling
+
   const release = await context.gate.acquire(signal)
   let handedOver = false
   try {
-    const clock = context.now ?? Date.now
     const started = clock()
     let renewed = false
     let claimTried = false
     let queueDeadline = 0
     for (let attempt = 0; ; attempt += 1) {
-      const res = await send()
+      let res
+      try {
+        res = await send()
+      } catch (e) {
+        if (signal?.aborted) throw abortError(signal)
+        if (isTimeoutError(e)) return timeoutResponse(e)
+        throw e
+      }
+      res = withIdleTimeoutResponse(res, context.idleTimeoutMs)
       let text
       let code
+      let queuedResponse = false
       if (res.status === 429) {
         const queued = queueInfoOf(res.headers)
         if (queued) {
+          queuedResponse = true
           void res.body?.cancel().catch(() => {})
           if (fallback) {
             // the next candidate is asked at once: this one leaves the
@@ -2379,14 +2849,33 @@ async function signedFetch(cred, input, init, context) {
         }
       }
       if (res.ok) {
-        const head = await peekAnswer(res)
+        let head
+        try {
+          head = await peekAnswer(res)
+        } catch (e) {
+          if (signal?.aborted) throw abortError(signal)
+          if (isTimeoutError(e)) return timeoutResponse(e)
+          throw e
+        }
         if (!head.code) {
-          if (chat.fold) return await foldAnswer(res, head, chat.names, fix)
+          if (chat.fold) {
+            try {
+              return await foldAnswer(res, head, chat.names, fix, parsed?.model ?? null)
+            } catch (e) {
+              if (signal?.aborted) throw abortError(signal)
+              if (isTimeoutError(e)) return timeoutResponse(e)
+              throw e
+            }
+          }
           handedOver = true
           // DSML names first, on the upstream's own shape: each snapshot carries
           // the whole text so far, so a tag is never cut in half there.
           const raw = replayBody(head, release)
-          const fixedRaw = fix ? fixDsmlInStream(raw, fix) : raw
+          // Line-preserving SSE pass: echo model + reasoning double-write +
+          // multi-line data + [DONE] stop/synthesis, before the gateway's own
+          // snapshot shape is rewritten.
+          const normalized = normalizeSseStream(raw, parsed?.model ?? null)
+          const fixedRaw = fix ? fixDsmlInStream(normalized, fix) : normalized
           // The snapshot rewrite runs after, and always: it is the answer's own
           // shape, and a tool-name pass that skips it (no tool was cut) would
           // hand the agent the snapshot shape instead of `delta.content`.
@@ -2413,7 +2902,13 @@ async function signedFetch(cred, input, init, context) {
         }
         return signInExpiredResponse(text)
       }
-      if (res.status === 403) return rebuildResponse(res, text, { "X-Magpie-Sign-In": "expired" })
+      if (res.status === 403) {
+        const info = hintForFailure(403, { code, text })
+        return rebuildResponse(res, text, {
+          "X-Magpie-Sign-In": "expired",
+          ...(info ? hintHeaders(info.category, info.hint) : {}),
+        })
+      }
       // The thinking parameter is the plugin's own: a model that refuses it
       // gets the request again as the caller wrote it.
       if (res.status === 400 && chat.injected && /thinking/i.test(text)) {
@@ -2453,8 +2948,32 @@ async function signedFetch(cred, input, init, context) {
       // than inside a 200: a 502 has magpie take the next account or model
       // instead of handing this 400 to the agent as a permanent refusal.
       if (!res.ok && isGenericParamRefusal(code, text)) return errorResponse(502, code, firstOf(errorMessageOf(text), "the gateway answered with an error"))
-      if (!res.ok) return rebuildResponse(res, text)
-      return errorResponse(embeddedErrorStatus(code, text), code, firstOf(errorMessageOf(text), "the gateway answered with an error"))
+      if (res.status === 429 && !queuedResponse) {
+        const retryMs = parseRetryAfterHeader(res.headers, clock()) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+        const waitMs = Math.min(Math.max(retryMs, 1_000), COOLDOWN_MAX_MS)
+        if (context.state) {
+          context.state.cooldownUntil = Math.max(num(context.state.cooldownUntil), clock() + waitMs)
+          context.state.cooldownMs = waitMs
+        }
+        return rebuildResponse(res, text, {
+          ...hintHeaders("rate_limited", HINT_429),
+          "retry-after": String(Math.max(1, Math.ceil(waitMs / 1_000))),
+        })
+      }
+      if (res.status === 402) {
+        const info = hintForFailure(402, { code, text })
+        return errorResponse(402, code, withHintMessage(firstOf(errorMessageOf(text), "上游返回 402"), info?.hint), info ? hintHeaders(info.category, info.hint) : {})
+      }
+      const info = hintForFailure(res.status, { code, text })
+      if (!res.ok) return rebuildResponse(res, text, info ? hintHeaders(info.category, info.hint) : {})
+      const embeddedStatus = embeddedErrorStatus(code, text)
+      const embeddedInfo = hintForFailure(embeddedStatus, { code, text })
+      return errorResponse(
+        embeddedStatus,
+        code,
+        firstOf(errorMessageOf(text), "the gateway answered with an error"),
+        embeddedInfo ? hintHeaders(embeddedInfo.category, embeddedInfo.hint) : {},
+      )
     }
   } finally {
     if (!handedOver) release()
@@ -2480,7 +2999,8 @@ function describeHttpFailure(status, text) {
   const detail = raw
     ? [firstOf(raw.error_code, String(raw.code ?? "")), firstOf(raw.error_msg, raw.message, raw.msg)].filter(Boolean).join(" ")
     : String(text ?? "").trim().slice(0, 200)
-  return detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`
+  const safe = redactSummary(detail, 300)
+  return safe ? `HTTP ${status}: ${safe}` : `HTTP ${status}`
 }
 
 /**
@@ -2504,13 +3024,13 @@ async function snapRequest(method, url, cred, fetcher, payload) {
     })
     text = await res.text()
   } catch (e) {
-    return { ok: false, message: e?.message ?? String(e) }
+    return { ok: false, message: redactText(e?.message ?? String(e)) }
   }
   if (!res.ok) return { ok: false, message: describeHttpFailure(res.status, text) }
   const raw = safeJson(text)
   if (!raw || Array.isArray(raw)) return { ok: false, message: "the answer could not be read" }
   if (raw.code !== undefined && Number(raw.code) !== 0) {
-    return { ok: false, message: firstOf(raw.message, raw.msg, `code ${raw.code}`) }
+    return { ok: false, message: redactText(firstOf(raw.message, raw.msg, `code ${raw.code}`)) }
   }
   return { ok: true, data: "data" in raw ? raw.data : raw }
 }
@@ -3152,6 +3672,15 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
   const retryBudgetMs = Number.isFinite(options?.retryBudgetMs) ? Math.max(0, options.retryBudgetMs) : SESSION_RETRY_BUDGET_MS
   const retryDelays = Array.isArray(options?.retryDelays) && options.retryDelays.length ? options.retryDelays : SESSION_RETRY_DELAYS_MS
   const queueBudgetMs = Number.isFinite(options?.queueBudgetMs) ? Math.max(0, options.queueBudgetMs) : QUEUE_BUDGET_MS
+  const firstByteTimeoutMs = Number.isFinite(options?.firstByteTimeoutMs) && options.firstByteTimeoutMs > 0
+    ? options.firstByteTimeoutMs
+    : DEFAULT_FIRST_BYTE_TIMEOUT_MS
+  const idleTimeoutMs = Number.isFinite(options?.idleTimeoutMs) && options.idleTimeoutMs > 0
+    ? options.idleTimeoutMs
+    : DEFAULT_STREAM_IDLE_TIMEOUT_MS
+  const modelsCacheTtlMs = Number.isFinite(options?.modelsCacheTtlMs) && options.modelsCacheTtlMs >= 0
+    ? options.modelsCacheTtlMs
+    : MODELS_CACHE_TTL_MS
   // 登录入口统一走 src/login-method.mjs：默认浏览器；下一期把
   // options.loginMethod = createBuiltinLogin(...) 传进来即可，不用改这里。
   const startLoginFlow =
@@ -3162,11 +3691,14 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
   const now = typeof options?.now === "function" ? options.now : Date.now
   const sleep = typeof options?.sleep === "function" ? options.sleep : delay
 
-  // CodeArts 独有的邀请能力。测试注入 fetch 时默认关闭，只有显式给邀请目录/文件才开启，
-  // 避免既有测试读真实账号或写真实缓存；生产运行时始终启用并使用 ~/.cache/magpie。
-  const inviteEnabled = typeof options?.fetch !== "function" || options?.invite === true ||
-    options?.inviteCacheDir !== undefined || options?.inviteAuthFile !== undefined
-  const inviteCacheDir = options?.inviteCacheDir ?? (typeof options?.fetch === "function" ? false : undefined)
+  // CodeArts 独有的邀请能力是自动写动作（取码 / 新账号确认邀请关系）：
+  // 默认关闭，必须显式 options.invite === true 才开启；测试注入的邀请目录/文件
+  // 同样视为显式开启（否则既有测试会读真实账号或写真实缓存）。
+  const inviteEnabled = options?.invite === true ||
+    options?.inviteCacheDir !== undefined ||
+    options?.inviteAuthFile !== undefined ||
+    options?.inviteLoginsFile !== undefined
+  const inviteCacheDir = options?.inviteCacheDir ?? (options?.invite === true ? undefined : false)
   const inviteModeOn = () => {
     try { return _ctx?.magpie?.option?.(PROVIDER, INVITE_MODE_KEY) === true } catch { return false }
   }
@@ -3212,6 +3744,8 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
         gate: createConcurrencyGate(maxInflight), benefit: null, regular: null, noBenefit: new Set(),
         claim: null, claiming: null, agentId: "", batches: undefined, batchesAt: 0,
         renewing: null, renewed: null, unconfirmed: null,
+        modelsCache: null, modelsLastGood: null, modelsFlight: null,
+        cooldownUntil: 0, cooldownMs: 0,
       })
     }
     return accounts.get(key)
@@ -3302,11 +3836,38 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
         }
         const identity = accountIdentityOf(cred).id
         if (identity) noteProviderAccount(PROVIDER, identity)
+        const toModels = (list, state) => Object.fromEntries(list.map((m) => [m.id, modelOf(provider, m, state)]))
         try {
           const state = await stateOf(cred)
-          const list = await fetchRemoteModels(cred, fetcher, state)
-          if (!list.length) return provider.models
-          return Object.fromEntries(list.map((m) => [m.id, modelOf(provider, m, state)]))
+          if (state.modelsCache && now() - state.modelsCache.at < modelsCacheTtlMs && state.modelsCache.list.length > 0) {
+            return toModels(state.modelsCache.list, state)
+          }
+          // Single-flight per account: concurrent model hook calls share one
+          // upstream read; a failure is never cached (and never overwrites the
+          // last good list), so the next call asks again.
+          if (!state.modelsFlight) {
+            state.modelsFlight = (async () => {
+              try {
+                const list = await fetchRemoteModels(cred, fetcher, state)
+                if (Array.isArray(list) && list.length > 0) {
+                  const at = now()
+                  state.modelsCache = { at, list }
+                  state.modelsLastGood = { at, list }
+                  return { ok: true, list }
+                }
+                return { ok: false, list: [] }
+              } catch (error) {
+                return { ok: false, list: [], error }
+              } finally {
+                state.modelsFlight = null
+              }
+            })()
+          }
+          const result = await state.modelsFlight
+          if (result.ok) return toModels(result.list, state)
+          const lastGood = state.modelsLastGood?.list
+          if (lastGood?.length > 0) return toModels(lastGood, state)
+          return provider.models
         } catch {
           return provider.models
         }
@@ -3435,6 +3996,8 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
           retryBudgetMs,
           retryDelays,
           queueBudgetMs,
+          firstByteTimeoutMs,
+          idleTimeoutMs,
           thinking,
           renewCredential,
           signInDead: () => signInDead,
@@ -3674,6 +4237,13 @@ export const _internal = {
   isRegularModel, queueInfoOf, waitInQueue, TRACE_QUEUE_URL, SESSION_HEADER,
   snapRequest, dailyCheckin,
   parseModelInfo, extractArray, fetchRemoteModels, dedupeAliases, shortAccountName, creditWindow, benefitWindow, usageFromStatistics,
+  // round-3 hardening helpers (tests / doctor)
+  DEFAULT_FIRST_BYTE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS, MODELS_CACHE_TTL_MS, COOLDOWN_MAX_MS,
+  echoedModelOf, normalizeEvent, normalizeCompletion, normalizeSseStream, doubleWriteReasoning,
+  withIdleTimeoutResponse, fetchWithFirstByteTimeout,
+  retryAfterMsOf, parseRetryAfterHeader, classifyForbidden, hintForFailure, hintHeaders, cooldownBlockedResponse,
+  timeoutError, isTimeoutError, HINT_402, HINT_403_RISK, HINT_403_CONTENT, HINT_403_PERMISSION, HINT_404, HINT_429, HINT_5XX,
+  HINT_TIMEOUT, HINT_ABORT, HINT_CAPTCHA, HINT_COOLDOWN,
 }
 
 
@@ -4162,7 +4732,7 @@ function officeAceWindow({ name, used, display, unit, resetsAt = "", expired = f
 async function fetchOfficeAceUsage(cred, fetcher = fetch) {
   const r = await officeAceSigned(cred, `${OA_SUBSCRIPTION_BASE}${OA_SUBSCRIPTION_PATH}`, "GET", undefined, fetcher)
   if (!r.ok) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     throw new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`)
   }
   let j
@@ -4237,7 +4807,7 @@ async function officeAceCheckin(cred, fetcher = fetch) {
   }
   const r = await officeAceSigned(cred, `${OA_SUBSCRIPTION_BASE}${OA_BONUS_CLAIM_PATH}`, "POST", undefined, fetcher)
   if (!r.ok || r.status < 200 || r.status >= 300) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     return {
       outcome: "failed",
       message: `HTTP ${r.status === 0 ? "（未发出/无响应）" : r.status}${detail === "" ? "" : `：${detail}`}`,
@@ -4348,7 +4918,7 @@ async function officeAceChatFetch({ input, init, credential, renew, fetcher = fe
       error: {
         type: "provider_error",
         message:
-          `OfficeAce（华为 MaaS）返回 HTTP ${status}：${said.slice(0, 200)}（${officeAceDiagnose(status, renewal)}）`,
+          `OfficeAce（华为 MaaS）返回 HTTP ${status}：${redactSummary(said, 200)}（${officeAceDiagnose(status, renewal)}）`,
         provider_status: status,
         credential_rejected: isOfficeAceBasicRejection(status, said),
         renewal_outcome: renewal,

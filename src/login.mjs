@@ -47,6 +47,7 @@ import {
 
 import { generateDpopKeyPair, importDpopKey, signDpop, signHuaweiRequest } from "./crypto.mjs"
 import { subscribeClientModelInfo } from "./maas.mjs"
+import { redactSummary } from "./redact.mjs"
 
 // ── ① 云端登记 state ──────────────────────────────────────────────
 
@@ -108,7 +109,7 @@ async function exchangeToken(code, codeVerifier, dpopPrivateJwk) {
   })
   const text = await r.text()
   if (!r.ok) {
-    throw new Error(`华为云 token 交换失败：HTTP ${r.status} ${text.slice(0, 200)}`)
+    throw new Error(`华为云 token 交换失败：HTTP ${r.status} ${redactSummary(text, 200)}`)
   }
   const token = JSON.parse(text)
   const c = token.credentials
@@ -145,7 +146,7 @@ async function fetchModelInfo(cred) {
   })
   const text = await r.text()
   if (!r.ok) {
-    throw new Error(`华为云权限校验失败：HTTP ${r.status} ${text.slice(0, 200)}`)
+    throw new Error(`华为云权限校验失败：HTTP ${r.status} ${redactSummary(text, 200)}`)
   }
 
   const j = JSON.parse(text)
@@ -161,7 +162,7 @@ async function fetchModelInfo(cred) {
       base = sub.maasBaseUrl
     } else {
       throw new Error(
-        "账号未开通 ModelArts MaaS：自动接入失败（" + (sub?.detail ?? "云端未返回 model_info") + "）。请稍后重试。",
+        "账号未开通 ModelArts MaaS：自动接入失败（" + redactSummary(sub?.detail ?? "云端未返回 model_info", 200) + "）。请稍后重试。",
       )
     }
   }
@@ -221,7 +222,7 @@ export async function beginLogin() {
       } catch (e) {
         // MaaS 权限读不到不阻断登录本身 —— 用户可能还没开通，但 STS 凭据有效
         info = {}
-        console.warn(`[officeace] 权限校验失败：${e?.message ?? e}`)
+        console.warn(`[officeace] 权限校验失败：${redactSummary(e?.message ?? e, 200)}`)
       }
       return { ...exchanged, ...info, codeVerifier }
     }
@@ -278,7 +279,7 @@ async function doRefresh(current, persist) {
   if (!r.ok) {
     const detail = await r.text().catch(() => "")
     console.warn(
-      `[officeace] STS 续期失败 HTTP ${r.status}：${detail.slice(0, 200)}` +
+      `[officeace] STS 续期失败 HTTP ${r.status}：${redactSummary(detail, 200)}` +
         "（refresh_token 是一次性的：若报 STS5.1806 已被消费，必须重新登录）",
     )
     throw Object.assign(new Error("OfficeAce 续期失败，请重新登录"), {

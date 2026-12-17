@@ -1,4 +1,7 @@
 node_modules/
+.agents/
+dist/
+coverage/
 *.tgz
 *.log
 .DS_Store

@@ -28,6 +28,7 @@ import {
 } from "./constants.mjs"
 
 import { basicAuthorization, signHuaweiRequest, signV11Request } from "./crypto.mjs"
+import { redactSummary } from "./redact.mjs"
 
 // ── 倍率 ──────────────────────────────────────────────────────────
 
@@ -120,7 +121,7 @@ export async function fetchCatalog(cred) {
     // ⚠ 保留响应正文里的条目代码：401 不等于登录失效。`APIG.1009` 是模型网关说
     //   「AppKey or AppSecret is invalid」，登录（STS）本身可能是好的，见 issue #59。
     const detail = await r.text().catch(() => "")
-    throw Object.assign(new Error(`OfficeAce 目录读取失败：HTTP ${r.status}${detail.trim() === "" ? "" : `：${detail.trim().slice(0, 200)}`}`), {
+    throw Object.assign(new Error(`OfficeAce 目录读取失败：HTTP ${r.status}${detail.trim() === "" ? "" : `：${redactSummary(detail.trim(), 200)}`}`), {
       status: r.status,
       body: detail,
       kind: /APIG\.1009/.test(detail) ? "bad-app-key" : "",
@@ -164,7 +165,7 @@ export async function fetchCatalog(cred) {
 export async function fetchUsage(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
   if (!r.ok) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     throw new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`)
   }
 
@@ -301,7 +302,7 @@ export async function fetchUsage(cred) {
 /** 读原始订阅响应（`GET /v1/subscription`），给 trial 判定用。 */
 export async function readSubscription(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
-  if (!r.ok) throw new Error(`订阅查询失败：HTTP ${r.status}${r.text ? `：${r.text.trim().slice(0, 200)}` : ""}`)
+  if (!r.ok) throw new Error(`订阅查询失败：HTTP ${r.status}${r.text ? `：${redactSummary(r.text.trim(), 200)}` : ""}`)
   try {
     return JSON.parse(r.text)
   } catch {
@@ -423,10 +424,10 @@ export async function claimTrialPackage(cred, opts = {}) {
     const signed = signHuaweiRequest("POST", url, headers, body, cred.access, cred.secret)
     r = await fetcher(url, { method: "POST", headers: signed, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
   } catch (e) {
-    return { ok: false, status: 0, detail: String(e?.message ?? e).slice(0, 200) }
+    return { ok: false, status: 0, detail: redactSummary(e?.message ?? e, 200) }
   }
   const text = await r.text().catch(() => "")
-  if (!r.ok) return { ok: false, status: r.status, detail: text.trim().slice(0, 300) }
+  if (!r.ok) return { ok: false, status: r.status, detail: redactSummary(text.trim(), 300) }
   let j = null
   try {
     j = JSON.parse(text)
@@ -461,7 +462,7 @@ export async function checkin(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${BONUS_CLAIM_PATH}`, cred, "POST")
 
   if (!r.ok || r.status < 200 || r.status >= 300) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     return {
       outcome: "failed",
       message: `HTTP ${r.status === 0 ? "（未发出/无响应）" : r.status}${detail === "" ? "" : `：${detail}`}`,

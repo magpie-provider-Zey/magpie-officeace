@@ -1,14 +1,17 @@
 {
   "name": "magpie-officeace",
   "version": "0.3.9",
-  "description": "Huawei Cloud for magpie: OfficeAce (果办) and CodeArts (码道) in one package — OAuth sign-in, live models, credit windows, daily check-in and CodeArts invitations.",
+  "description": "Huawei Cloud for magpie: OfficeAce (果办) and CodeArts (码道) in one package — OAuth sign-in, live models, credit windows, daily check-in, and safe-by-default options.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
   "scripts": {
     "publish:npm": "node publish-npm.mjs",
     "test": "node --test \"tests/*.test.mjs\"",
-    "check:ua": "node scripts/check-ua.mjs ."
+    "check": "node scripts/doctor.mjs && node scripts/check-ua.mjs .",
+    "check:ua": "node scripts/check-ua.mjs .",
+    "doctor": "node scripts/doctor.mjs",
+    "probe": "node scripts/probe-live.mjs"
   },
   "files": [
     "AGENTS.md",
@@ -16,12 +19,14 @@
     "index.mjs",
     "src",
     "docs",
+    "scripts",
     "README.md",
     "CHANGELOG.md",
     "NOTICE.md",
     "LICENSE",
     "publish-npm.mjs",
-    "tests"
+    "tests",
+    "assets"
   ],
   "keywords": [
     "magpie",
@@ -43,12 +48,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MYCF711/magpie-officeace.git"
+    "url": "git+https://github.com/magpie-provider-Zey/magpie-officeace.git"
   },
   "bugs": {
-    "url": "https://github.com/MYCF711/magpie-officeace/issues"
+    "url": "https://github.com/magpie-provider-Zey/magpie-officeace/issues"
   },
-  "homepage": "https://github.com/MYCF711/magpie-officeace#readme",
+  "homepage": "https://github.com/magpie-provider-Zey/magpie-officeace#readme",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },
@@ -57,8 +62,9 @@
     "maxConcurrency": 3,
     "name": "华为云 HUAWEI",
     "summary": {
-      "zh": "华为云双 provider：OfficeAce（果办）与 CodeArts（码道）一个包接入，OAuth 登录、实时模型目录、积分窗口、每日签到与 CodeArts 自动邀请。",
-      "en": "Huawei Cloud in one package: OfficeAce and CodeArts — OAuth sign-in, live models, credit windows, daily check-in and CodeArts invitations."
+      "zh": "华为云双 provider：CodeArts（码道）与 OfficeAce（果办）一个包接入，OAuth 登录、实时模型目录、积分窗口、每日签到与默认关闭的 CodeArts 邀请。",
+      "en": "Huawei Cloud in one package: CodeArts and OfficeAce — OAuth sign-in, live models, credit windows, daily check-in and opt-in CodeArts invitations."
     }
-  }
+  },
+  "author": "Zey0829"
 }

@@ -4,6 +4,8 @@
 >
 > 这里放的是：协议事实、为什么这么上报、怎么验证、哪些地方故意不做。
 > 每条都尽量带「实测判据」—— 不是推测。
+>
+> 私人仓库，仅限受邀成员使用；非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
 
 OfficeAce（华为云 AgentArts / MaaS）做成 magpie 供应商插件：华为云 OAuth（PKCE + DPoP）
 登录、实时模型目录与消费倍率、订阅积分分桶、每日签到，以及 Bearer → Basic 的请求接管。
@@ -453,4 +455,60 @@ m quota
 - **不猜试用桶的到期时间**：`.trial` 不带到期字段就不显示到期。
 - **不列选不了的模型**：见上「26 / 9 / 7」。
 - **不做 OfficeAce 邀请**：OfficeAce 订阅面没有邀请路由，不伪造开关或端点。CodeArts 的
-  `INVITE_USER` / generate / confirm-by-code 已实现并有离线协议与接线测试，见上「CodeArts 自动邀请」。
+  `INVITE_USER` / generate / confirm-by-code 已实现并有离线协议与接线测试，见上「CodeArts 自动邀请」；
+  第三轮起默认关闭，需插件选项 `invite: true` 才自动取码 / 确认。
+
+---
+
+## 第三轮本地加固（2026-12-17）
+
+### 并发与节流配置（核对结果）
+
+| 配置 | 默认 | 边界 / 说明 |
+|---|---|---|
+| `maxInflight`（CodeArts） | 3 | 只能下调，`Math.min(x, 3)`；供应商单账号最多 3 个并发会话 |
+| `retryBudgetMs` / `retryDelays` | 150000 / [2,4,6,8,10]s 末项循环 | `TM.00001041` 会话上限时按 budget 重试，超预算转 429 |
+| `queueBudgetMs` | 300000 | 网关排队（429 `queue-status: queued`）等待上限，超时离开队列转 429 |
+| `firstByteTimeoutMs` | 60000 | 聊天等待响应头/首包的上限；超时 504 `first_byte_timeout` |
+| `idleTimeoutMs` | 120000 | 响应体相邻 chunk 空闲超时上限；输出前 504 `stream_idle_timeout`，输出后流以 TimeoutError 结束，不重试 |
+| `modelsCacheTtlMs` | 300000 | 账号模型目录 TTL；0 表示每次都问上游 |
+| 429 冷却 | 按 `Retry-After`，无则 30000ms | 封顶 1800000ms（30 分钟）；冷却期内 429 `account_cooldown`，不发上游 |
+| `options.invite` | `false` | CodeArts 自动邀请默认关闭，显式开启才取码/确认 |
+| `options.autoUpdate` | `false` | OfficeAce 自动更新默认关闭，显式开启才排期 |
+| `options.autoTrialClaim` | `false` | 自动领 0 元 trial 订单默认关闭，显式开启才尝试 |
+
+### SSE 回显、reasoning 与超时
+
+- `echoedModelOf(upstreamModel, requestedModel)`：仅当上游 model 与请求 id/去掉 `codearts/` 前缀后的 id 相同，
+  或等于目录中该模型的显示名 / prettify 形式时，改写为请求原字符串；未知值或日期别名（如
+  `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）原样透传。流式每个事件、折叠 JSON 与 `completionFromChunks` 共用该规则。
+- `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`
+  拼接后解析并重发单行；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
+- `doubleWriteReasoning`：非空 `reasoning_content` 与 `reasoning` 同时写；折叠 message 同样双写。
+- `parseSseEvents` 同步支持多行 `data:`。
+- 首包用 `fetchWithFirstByteTimeout`（Promise.race + AbortController，调用方 abort 仍为 AbortError），响应体用
+  `withIdleTimeoutResponse` 包一层空闲超时计时。重试只发生在响应交给调用方之前（`handedOver` 之后不再重试）。
+
+### 错误、Retry-After 与脱敏
+
+- `Retry-After`：`retryAfterMsOf` 支持 delta-seconds 与 HTTP-date；非队列 429 原样保留正文，响应头带
+  `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
+  并按账号记冷却。OfficeAce `chatFetch` 也做同样的解析/冷却/脱敏。
+- 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
+  403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
+- captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。
+- `src/redact.mjs` 的 `redactText` / `redactSummary` / `redactHeaders` 应用到 `errorResponse`、`rebuildResponse`、
+  `describeHttpFailure`、`snapRequest`、OfficeAce `chatFetch`/`api.mjs`/`login.mjs` 错误文案与 `index.mjs` 日志。
+
+### 目录缓存 last-good
+
+- `accountState` 增加 `modelsCache`、`modelsLastGood`、`modelsFlight`。
+- TTL 内直接返回缓存；并发调用共享同一个 `modelsFlight` promise（single-flight）；拉取成功才写缓存与 last-good；
+  失败或空列表不写缓存、不覆盖 last-good，有 last-good 时返回旧目录，否则退回静态表。
+
+### 安全默认与凭据处理
+
+- 自动更新、自动领 trial、CodeArts 自动邀请默认关闭（见上表）；签到只实现 `auth.checkin`，调度由宿主负责；
+  遇到验证码/滑块如实上报不代解。
+- 插件不提供账号/凭据导出；凭据只存在 magpie 的 `plugin-auth.json`，`authFile` 只读；邀请缓存、签到台账与
+  doctor 输出不含凭据。删除账号不影响华为云侧数据。

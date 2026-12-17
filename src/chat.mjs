@@ -30,9 +30,59 @@ import {
   isBasicCredentialRejection,
 } from "./credential.mjs"
 import { basicAuthorization } from "./crypto.mjs"
+import { redactSummary, redactText } from "./redact.mjs"
+import { createHash } from "node:crypto"
 
 /** provider id 前缀 */
 const PREFIX = "officeace/"
+
+// ---- 429 Retry-After、冷却与中文 hint --------------------------------------
+
+const COOLDOWN_MAX_MS = 30 * 60 * 1000
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 30_000
+const chatCooldowns = new Map() // sha256(appKey+base) → until ms
+
+const HINT_402 = "上游返回 402（额度/余额不足）：请检查账号积分或套餐余量；插件不代扣费。"
+const HINT_403 = "上游权限或风控拒绝（403）：请稍后重试或确认账号已开通该模型；不是登录失效。"
+const HINT_404 = "上游返回 404：模型名不对，或该模型不在这个账号的套餐里。"
+const HINT_429 = "上游限流（429）：已按 Retry-After 记录账号冷却，冷却期内请求不再发往上游。"
+const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策略切换账号或模型。"
+const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
+const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
+
+/** Retry-After 秒数或 HTTP 日期 → 毫秒；不可读返回 undefined。 */
+export function retryAfterMsOf(value, now = Date.now()) {
+  if (value === null || value === undefined) return undefined
+  const raw = String(value).trim()
+  if (!raw) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw)
+    return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 1000) : undefined
+  }
+  const at = Date.parse(raw)
+  if (Number.isNaN(at)) return undefined
+  return Math.max(0, at - now)
+}
+
+function cooldownKeyOf(cred) {
+  return createHash("sha256").update(`${cred?.modelAppKey ?? ""}\n${cred?.maasBaseUrl ?? ""}`).digest("hex").slice(0, 16)
+}
+
+/** 中文 hint + 分类（只用 ASCII header 传中文时 percent-encode）。 */
+function officeAceHintOf(status, text = "") {
+  const body = String(text ?? "")
+  if (CAPTCHA_PATTERN.test(body)) return { category: "captcha_required", hint: HINT_CAPTCHA }
+  if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
+  if (status === 403) {
+    if (/风控|risk[\s_-]?control|blacklist|黑名单/i.test(body)) return { category: "risk_control", hint: "上游风控拦截（403）：请稍后重试或更换网络出口；不是登录失效。" }
+    if (/内容|content[\s_-]?filter|审核|敏感|违规|policy|safety|moderation/i.test(body)) return { category: "content_filtered", hint: "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。" }
+    return { category: "permission_denied", hint: HINT_403 }
+  }
+  if (status === 404) return { category: "model_unavailable", hint: HINT_404 }
+  if (status === 429) return { category: "rate_limited", hint: HINT_429 }
+  if (status >= 500) return { category: "upstream_error", hint: HINT_5XX }
+  return null
+}
 
 /**
  * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id。
@@ -76,6 +126,28 @@ export async function chatFetch({ input, init, credential, renew }) {
 
   const target = `${maasBase(credential)}${CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  const cKey = cooldownKeyOf(credential)
+  const coolingUntil = chatCooldowns.get(cKey) ?? 0
+  if (coolingUntil > Date.now()) {
+    const secs = Math.max(1, Math.ceil((coolingUntil - Date.now()) / 1000))
+    return Response.json(
+      {
+        error: {
+          type: "rate_limit_exceeded",
+          message: `OfficeAce（华为 MaaS）账号限流冷却中，请 ${secs} 秒后再试（冷却期内请求未发往上游）`,
+          provider_status: 429,
+        },
+      },
+      {
+        status: 429,
+        headers: {
+          "retry-after": String(secs),
+          "x-magpie-error-category": "rate_limited",
+          "x-magpie-error-hint": encodeURIComponent(HINT_429),
+        },
+      },
+    )
+  }
 
   const call = (cred) =>
     fetch(target, {
@@ -100,12 +172,16 @@ export async function chatFetch({ input, init, credential, renew }) {
     throw e
   }
 
-  if (response.ok) return response
+  if (response.ok) {
+    chatCooldowns.delete(cKey)
+    return response
+  }
 
   // ── 失败：判断要不要续期后重发 ──
   const text = await response.text().catch(() => "")
   let finalStatus = response.status
   let finalText = text
+  let finalHeaders = response.headers
   let renewal = "not-attempted" // 四态，不是布尔
 
   const shouldRenew =
@@ -126,13 +202,28 @@ export async function chatFetch({ input, init, credential, renew }) {
     } else if (basicAuthFingerprint(renewed) !== before) {
       renewal = "changed"
       const retry = await call(renewed)
-      if (retry.ok) return retry
+      if (retry.ok) {
+        chatCooldowns.delete(cKey)
+        return retry
+      }
       finalStatus = retry.status
       finalText = await retry.text().catch(() => "")
+      finalHeaders = retry.headers
     } else {
       // 续期跑了，但决定鉴权的三个字段逐字节没变 ⇒ 重发没有意义
       renewal = "unchanged"
     }
+  }
+
+  const info = officeAceHintOf(finalStatus, finalText)
+  const headers = {
+    ...(info ? { "x-magpie-error-category": info.category, "x-magpie-error-hint": encodeURIComponent(info.hint) } : {}),
+  }
+  if (finalStatus === 429) {
+    const retryMs = retryAfterMsOf(finalHeaders?.get?.("retry-after")) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS
+    const waitMs = Math.min(Math.max(retryMs, 1_000), COOLDOWN_MAX_MS)
+    chatCooldowns.set(cKey, Date.now() + waitMs)
+    headers["retry-after"] = String(Math.max(1, Math.ceil(waitMs / 1000)))
   }
 
   return Response.json(
@@ -141,13 +232,14 @@ export async function chatFetch({ input, init, credential, renew }) {
         type: "provider_error",
         message:
           `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：` +
-          `${finalText.slice(0, 200)}（${diagnose(finalStatus, renewal, errorKindOf(finalText))}）`,
+          `${redactSummary(finalText, 200)}（${diagnose(finalStatus, renewal, errorKindOf(finalText))}）` +
+          `${info?.hint ? `（${redactText(info.hint)}）` : ""}`,
         provider_status: finalStatus,
         credential_rejected: isBasicCredentialRejection(finalStatus, finalText),
         renewal_outcome: renewal,
       },
     },
-    { status: finalStatus >= 400 ? finalStatus : 502 },
+    { status: finalStatus >= 400 ? finalStatus : 502, headers },
   )
 }
 

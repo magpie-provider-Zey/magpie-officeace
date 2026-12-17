@@ -1,3 +1,39 @@
+# CHANGELOG
+
+## 0.3.9 — 2026-12-17 仓库文档整理
+
+不改插件代码与测试语义，只按私人仓库模板统一文档与元数据：
+
+- `README.md`：居中标题、徽章与私人仓库说明；重排为通道（codearts 为主、officeace 保留）→ 模型目录 → 登录与续期 → 额度 → 签到与插件选项 → 安装与测试 → 目录结构 → 已知限制 → 许可与来源；保留原参考源表格与既有检查关键字。
+- `NOTICE.md`：改为上游基线、本地修改清单、第三方 MIT 声明、参考源与免责声明。
+- `package.json`：仓库地址改为 `github:magpie-provider-Zey/magpie-officeace`，补 `homepage` / `author` / `bugs`，`files` 加入 `assets`；`version` 仍为 0.3.9，脚本不变。
+- 新增 `assets/icon.png`（取自原 `magpie.icon`），`.gitattributes`（LF、PNG 二进制）；`.gitignore` 补常见临时目录；CI 改为自包含的语法检查 + `node --test tests/*.test.mjs` + `npm pack --dry-run`。
+- 验收：`node --test "tests/*.test.mjs"` 401 项通过、0 失败；`node scripts/doctor.mjs` 通过；`node scripts/check-ua.mjs .` 失败 0；详见本次整理报告。
+
+## 0.3.9-local.20261217-r3 — 2026-12-17 第三轮本地加固
+
+主目标 `codearts`（华为云码道），同包 `officeace`（果办）同步补脱敏、安全默认与 chat 限流冷却，不改模型对外 id。
+
+改了什么：
+- **回显与 SSE（P0）**：`echoedModelOf` 只重写与请求等价/已知显示名的 `model` 回声为请求 id，未知或真实换模型原样透传（流式逐事件、折叠 JSON 同规则）。新增 `normalizeSseStream`：跨 chunk 逐行保留 LF/CRLF/空行，多行 `data:` 拼接后解析，`[DONE]` 完整即停读并取消上游，上游未发 `[DONE]` 时补齐。`parseSseEvents` 支持多行 data；JSON 与 SSE 双写 `reasoning_content` / `reasoning`。
+- **错误与脱敏（P1）**：新增 `src/redact.mjs`（Bearer/Basic/JWT/签名串/华为云 AK/SK/security_token/refresh_token/modelAppKey/DPoP 私钥/手机号），应用到错误文案、上游正文摘要、登录失败原因与日志。429 解析并透传 `Retry-After`（秒/HTTP 日期）并记账号冷却（上限 30 分钟，冷却期不发上游）；402/403（风控/内容过滤/权限）/404/5xx/Timeout/Abort 中文 hint（`x-magpie-error-category` / percent-encode `x-magpie-error-hint`）；captcha 如实上报不代解。
+- **请求韧性与目录（P1）**：CodeArts 模型目录加 TTL（默认 5 分钟）+ single-flight + last-good（失败不缓存、不覆盖旧目录）；SSE 首包 60 秒 / 空闲 120 秒超时（输出前 504；输出后以 TimeoutError 结束流且不自动重试）；`output handedOver` 后不再重试。OfficeAce `chatFetch` 同步 429 Retry-After、账号冷却与脱敏。
+- **安全默认（P1）**：CodeArts 自动邀请默认关闭（需 `options.invite=true`）；OfficeAce 自动更新默认关闭（需 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1`）；自动领取个人体验版默认关闭（需 `options.autoTrialClaim=true` 或 `MAGPIE_OFFICEACE_TRIAL_CLAIM=1`）；签到仍只由 magpie 调度。README/docs 文档化账号与凭据处理（不导出凭据、`authFile` 只读、缓存/台账不含凭据）。
+- **工程**：新增 `scripts/doctor.mjs`（只读离线自检，不输出凭据）与 `scripts/probe-live.mjs`（经 3426 的只读 `GET /v1/models`，拒绝直连 3425）；`package.json` 增加 `check` / `doctor` / `probe` 脚本与 `files` 里的 `scripts`；README 补 CodeArts 模型表/文件对照/选项/已知限制/测试命令；NOTICE 更新；`docs/internals.md` 补并发节流核对、SSE/超时/错误/目录缓存/安全默认。
+
+怎么验证：
+- `node --test "tests/*.test.mjs"`：全部通过（含既有 361 项与新增 redact / r3-hardening / safe-defaults / doctor-probe 用例），0 失败，exit 0。
+- `node scripts/doctor.mjs`：通过，0 失败；`node scripts/check-ua.mjs .`：失败 0（保留原有 2 条警告）。
+- 改动与新增 `.mjs` 文件 `node --check` 全部通过。
+- 补丁集 `plugin-patches/magpie-officeace/` 在 `_upstream/officeace-0.3.9` 临时副本上实测 `git apply --check`、apply 与 `reapply.ps1` 通过。
+- 证据档位：单元/端到端 mock + 静态审查；未重载插件、未发真实上游请求。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关；运行中的 3425 是否加载新代码未验证。
+- 未对真实上游压测首包/空闲超时、429 冷却阈值与 `Retry-After` 解析、403 分类文案。
+- `scripts/probe-live.mjs --run` 未执行；真实会话里的 `model` 透传后宿主 swapped 判定未测。
+- 临时 AK/SK 续期与 IAM 手机号读取逻辑未改，但未做真机续期回归。
+
 ## 0.3.9 — 2026-12-05
 
 **给带工具调用的请求默认加 `tool_stream: true`（#54）：GLM-5.x 会把 `delta.tool_calls` 憋到整段参数
