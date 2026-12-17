@@ -28,9 +28,11 @@
 
 - 登录：华为云 OAuth（PKCE + DPoP），浏览器里完成，没有密码框；令牌交换走 STS，拿到临时 AK/SK 与 `security_token`。账号显示名与手机号来自华为云 IAM，手机号读一次后打码成 `138****8000`。
 - 推理与签名：CodeArts 的 snap-access / opengw 请求统一由 `signFor` 做 SDK-HMAC 签名；UA 不参与签名，签名算完再写入请求头。
-- 模型目录：静态表 8 个模型（见下），登录后由账号实时目录合并覆盖，实时目录还包含免费额度模型、内置模型与主 Agent 列表里的条目，常见 9 个左右。视觉模型（`-vl`）不列出。目录按账号缓存：TTL 默认 5 分钟、并发 single-flight、TTL 过期后上游失败返回 last-good（失败不写缓存，下次继续重试）；没有 last-good 时退回静态表。
-- 回显：`echoedModelOf` 只重写「与请求等价 / 已知显示名」的 `model` 回声为请求 id；未知值或真实换模型的上游值原样透传。流式逐事件、折叠 JSON 与 `completionFromChunks` 共用同一规则。
-- SSE 与 reasoning：`normalizeSseStream` 跨 chunk 逐行解析，未改动事件保留 LF/CRLF/空行；多行 `data:` 用 `\n` 拼接后解析；`[DONE]` 完整即停读并取消上游 reader；上游未发 `[DONE]` 时补齐。非流式与流式都把 `reasoning_content` 与 `reasoning` 双写。
+- 模型目录：静态表 8 个模型（见下），登录后由账号实时目录合并覆盖，实时目录还包含免费额度模型、内置模型与主 Agent 列表里的条目，常见 9 个左右。视觉模型（`-vl`）不列出；主 Agent 列表里标记为 `own` / `hidden` 的条目与显式禁用的模型会从最终列表移除（过滤为空也不回退放回，只放宽账号/套餐门槛）。目录按账号缓存：TTL 默认 5 分钟、并发 single-flight、TTL 过期后上游失败返回 last-good（失败不写缓存，下次继续重试）；没有 last-good 时退回静态表。
+- 上下文与 tag：真实上下文 >= 1,000,000 统一写 `limit.context = 1,000,000`（前端显示 `1M`，不写 1,048,576 变成 `1.0M`）；< 1,000,000 保留真实值并写 K tag（`Math.round(context/1000)+"K"`，如 `203K`）。已有其它 tag 时合并为 `203K · 原tag`，总长 <= 16 字；无真实来源时不写 `limit.context`，不猜。
+- 回显：流式与非流式成功响应里的 `model` 统一改写为请求的公开模型 id（含大小写不同、日期别名、未知 raw id；流式缺 model 的 choices 事件也补齐），不泄漏上游 raw id。reasoning 与 usage 原样保留。
+- 输出上限：`MAX_OUTPUT_TOKENS = 32000`，与 `/api/v1` 实测一致；聊天基址固定为 `/api/v1`（`/api/v2` 回 400 `InferHub.APIG.0101.404`）。
+- SSE 与 reasoning：`normalizeSseStream` 跨 chunk 逐行解析，未改动事件保留 LF/CRLF/空行；多行 `data:` 用 `\n` 拼接后解析并重发单行，改写 model 或折叠多行 data 时只重写 data 行，保留同块的 `event:` / `id:` / `retry:` / 注释行；`[DONE]` 完整即停读并取消上游 reader；上游未发 `[DONE]` 时补齐。非流式与流式都把 `reasoning_content` 与 `reasoning` 双写。
 - 超时：首包超时默认 60 秒、SSE 空闲超时默认 120 秒，替代整请求硬墙钟。输出前超时返回 504（`first_byte_timeout` / `stream_idle_timeout`）；流一旦交给调用方就不再自动重试，超时以 TimeoutError 结束流。
 - 错误与冷却：429 解析并透传 `Retry-After`（秒数或 HTTP 日期），同时记账号冷却（默认 30 秒、上限 30 分钟；冷却期直接返回 429 `account_cooldown`，不再发上游）。402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort 带中文 hint，走 `x-magpie-error-category` 与 UTF-8 percent-encode 的 `x-magpie-error-hint` 响应头；403/404/5xx 保留上游正文原样。
 - 验证码：遇到 `captcha` / 验证码 / 人机验证 / 滑块时如实上报为 `captcha_required`，hint 明写不代为识别或绕过；请在官方页面手动完成后重试。
@@ -43,7 +45,9 @@
 - 登录后可自动补 `model_info`（`POST {CLAW_BASE}/v1/claw/client-subscription`），把 `model_app_key` / `model_app_secret` 写回账号，不用打开客户端 UI。
 - 续期：STS 凭据到期前 10 分钟自动续期，并发续期合并；`persistCredential` 按宿主契约 `{ path: { id }, body }` 写回。
 - 转发：`officeace/<id>` 还原成厂商 id，`Authorization` 由 `Bearer` 改写为 `Basic base64(appKey:appSecret)`，上游本身就是 OpenAI 协议。
-- 模型目录：平台注册表 26 条 → 计费清单 9 条 → 实际显示 7 条（交集再剔除已知必 404 的占位 id）。倍率来自订阅面计费清单，显示在模型名上；拉取失败沿用上一份成功缓存，不清空。
+- 模型目录：平台注册表 → 计费清单 → 交集并剔除已知必 404 的占位 id；倍率写进 `model.rate`（不再拼进显示名）。倍率缓存按账号身份分区，A 账号的清单与失败旧表不会被 B 账号复用。无倍率表或零交集时回退当前账号原目录（仍剔除已知不可用），保持非空，不退回未经验证的静态表。
+- 上下文与 tag：上游目录有真实 `context_length` / `max_input_tokens` / `max_tokens` 时才写 `limit` 与 tag；当前目录只有 id/name，因此不写猜测的 1M / 128K。真实值 >= 1,000,000 归一为 1,000,000，< 1,000,000 保留真实值并带 K tag。
+- 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id，流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
 - 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（上限 30 分钟）；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。
 - 未接入 MaaS：凭据缺 `modelAppKey` 时卡片 plan 显示「未接入 MaaS」，不误报登录失效；`usage()` / `loader()` / `models()` 会在缓存期内自动补拉 `model_info`，补到即可用模型。
 - 受控浏览器：打开 MaaS 控制台时用按账号复用的持久 profile + CDP 注入已保存的华为云 Cookie；拿不到浏览器时回退系统浏览器。
@@ -52,35 +56,37 @@
 
 ### CodeArts 静态目录（未登录与 last-good 缺失时）
 
-| 模型 id | 上下文（tokens） | 说明 |
-|---|---|---|
-| `GLM-5.2` | 202752 | 静态目录 |
-| `GLM-5.1` | 后端默认 | 静态目录 |
-| `glm-5.3-flash` | 1048576 | 静态目录 / 免费额度常见 |
-| `openpangu-2.0-flash` | 后端默认 | 静态目录 |
-| `openpangu-2.0-pro` | 后端默认 | 静态目录 |
-| `deepseek-v4-flash-0731` | 后端默认 | 注册的免费模型 id（日期不可省） |
-| `deepseek-v4-pro-0813` | 后端默认 | 注册的免费模型 id |
-| `deepseek-v4.1-flash` | 1000000 | 静态目录 / 免费额度常见 |
+| 模型 id | 上下文（tokens） | tag | 说明 |
+|---|---|---|---|
+| `GLM-5.2` | 202752 | `203K` | 静态目录 |
+| `GLM-5.1` | 后端默认 | — | 静态目录 |
+| `glm-5.3-flash` | 1000000 | — | 静态目录 / 免费额度常见 |
+| `openpangu-2.0-flash` | 后端默认 | — | 静态目录 |
+| `openpangu-2.0-pro` | 后端默认 | — | 静态目录 |
+| `deepseek-v4-flash-0731` | 1000000 | — | 注册的免费模型 id（日期不可省） |
+| `deepseek-v4-pro-0813` | 1000000 | — | 注册的免费模型 id（日期不可省） |
+| `deepseek-v4.1-flash` | 1000000 | — | 静态目录 / 免费额度常见 |
 
-- 登录后实时目录常见 9 个，本表是保底；输出上限声明为 `MAX_OUTPUT_TOKENS`（65536）；`-vl` 不列出；全部按纯文本声明。
+- 登录后实时目录常见 9 个，本表是保底；输出上限声明为 `MAX_OUTPUT_TOKENS`（32000）；`-vl` 不列出；全部按纯文本声明。
+- 上下文有真实值才写：>= 1,000,000 归一为 1,000,000；< 1,000,000 保留真实值并带 K tag。8 个静态模型里 `GLM-5.1`、`openpangu-2.0-flash`、`openpangu-2.0-pro` 没有来源，不写上下文。
 - `glm-5.3` 系列默认不开启 thinking，避免工具调用空转。
 
-### OfficeAce 可计费目录（登录后实时交集）
+### OfficeAce 可计费目录（登录后按账号实时交集）
 
-| 模型 | 上下文 | 倍率 |
+| 模型 | 上下文 / 输出 | 倍率 |
 |---|---|---|
-| `glm-5.3-flash` | 1M | x0.08 |
-| `deepseek-v4.1-flash` | 1M | x0.18 |
-| `deepseek-v4-flash-0731` | 1M | x0.27 |
-| `glm-5.1` | 1M | x0.67 |
-| `glm-5.2` | 1M | x0.70 |
-| `glm-5.3` | 1M | x0.79 |
-| `kimi-k3` | 1M | x2.38 |
+| `glm-5.3-flash` | 上游未提供（不写 limit） | x0.08 |
+| `deepseek-v4.1-flash` | 上游未提供（不写 limit） | x0.18 |
+| `deepseek-v4-flash-0731` | 上游未提供（不写 limit） | x0.27 |
+| `glm-5.1` | 上游未提供（不写 limit） | x0.67 |
+| `glm-5.2` | 上游未提供（不写 limit） | x0.70 |
+| `glm-5.3` | 上游未提供（不写 limit） | x0.79 |
+| `kimi-k3` | 上游未提供（不写 limit） | x2.38 |
 
-- 输出上限声明 128K，支持工具调用与推理链，不支持图片输入。
-- 未登录时静态声明 10 个模型；登录后只列计费清单里真能跑的 7 个。
-- 平台注册表 26 个里含测试版与未开通计费的 id；`deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-bnt`、`deepseek-v4-pro` 实测必 404，任何情况下都不列出。
+- 上游目录只有 id/name，不带 `context_length` / `max_input_tokens` / `max_tokens`，所以不写猜测的 1M / 128K；若账号目录带了真实字段，则按「>=1M 归一为 1,000,000、<1M 保留并带 K tag」输出。
+- 支持工具调用与推理链，不支持图片输入；倍率写入 `model.rate`，不再拼进显示名。
+- 未登录时静态声明 7 个已知可计费模型，不写猜测的 limit；登录后按账号计费清单与目录交集过滤，无倍率或零交集时回退当前账号原目录（剔除已知不可用）并保证非空。
+- 平台注册表里含测试版与未开通计费的 id；`deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-bnt`、`deepseek-v4-pro` 实测必 404，任何情况下都不列出。跨账号倍率缓存已按账号身份分区。
 
 ## 登录与续期
 
@@ -126,7 +132,7 @@ magpie plugin login officeace
 仓库是私有的，本机 git 需要具备对应 GitHub 授权，例如先执行 `gh auth login`。
 
 ```bash
-node --test "tests/*.test.mjs"     # 全部离线测试，401 项通过
+node --test "tests/*.test.mjs"     # 全部离线测试，426 项通过
 node scripts/check-ua.mjs .        # 出站 UA 静态检查
 node scripts/doctor.mjs            # 只读离线自检（不联网、不打印凭据）
 npm run check                      # doctor + check-ua
@@ -152,7 +158,8 @@ src/maas.mjs                 MaaS 权限校验、目录
 src/auto-maintenance.mjs     自更新兜底（默认关闭）
 src/console-browser.mjs      受控浏览器与 MaaS 控制台
 src/isolated-login.mjs       「添加其他华为云账号」一次性隔离窗口
-src/models.mjs               OfficeAce 目录过滤与倍率
+src/models.mjs               OfficeAce 目录过滤、倍率与模型条目
+src/model-limits.mjs         共享 limit/tag/显示名归一（1M 归一、<1M K tag、16 字合并）
 src/crypto.mjs               V11 与华为云签名
 src/constants.mjs            域名、出站 UA、静态模型
 src/accounts.mjs / src/login-method.mjs / src/officeace-client.mjs / src/phone.mjs / src/credential.mjs
@@ -160,13 +167,14 @@ scripts/doctor.mjs           只读离线自检（不联网、不打印凭据）
 scripts/probe-live.mjs       经 3426 的只读探活（禁止直连 3425）
 scripts/check-ua.mjs         出站 UA 静态检查
 docs/internals.md            协议事实、实测判据与技术附录
-tests/*.test.mjs             离线 mock 测试（25 个文件，401 项）
+tests/*.test.mjs             离线 mock 测试（26 个文件，426 项）
 ```
 
 ## 已知限制
 
 - SSE 超时、429 冷却阈值与 `Retry-After` 解析只在假 fetch / 假时钟下验证，未对真实上游压测；流式输出后不会透明重试（由调用方 / 宿主决定）。
-- 上游 `model` 为未知值时原样透传，是否判为 swapped 由宿主决定；真实会话里的宿主判定未测。
+- 回显改写与 SSE 逐事件处理只在假 fetch / 假流下验证；真实上游的 raw id 变体与宿主 served 判定未做真机会话回归。
+- OfficeAce 上游目录当前只有 id/name，未提供真实上下文与输出上限；插件如实不写 `limit`，需等上游目录带 `context_length` / `max_tokens` 后再验证。
 - 临时 AK/SK / `security_token` 续期与 IAM 手机号读取沿用原实现，未改协议，也未做真机续期回归。
 - OfficeAce 与 CodeArts 共用一套华为云凭据来源；OfficeAce 的 `model_info` 后台补拉按账号缓存 6 小时。
 - 「未接入 MaaS」时开通预置服务只能在华为云控制台手动完成，插件只做「检测 + 把你送到对的地方」；控制台是浏览器 Cookie 会话，不能用 OAuth 凭据换。

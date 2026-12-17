@@ -34,10 +34,10 @@ const buf = (s) => new TextEncoder().encode(s)
 // completions` answers 400 `InferHub.APIG.0101.404`, while `…/api/v1/chat/
 // completions` answers 200 (model=deepseek-v4.1-flash). A future edit that
 // silently swings the base back to v2 must turn this test red.
-test("CHAT_API_BASE is pinned to CodeArts' /api/v2 chat endpoint", () => {
+test("CHAT_API_BASE is pinned to CodeArts' /api/v1 chat endpoint", () => {
   assert.equal(
     x.CHAT_API_BASE,
-    "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2",
+    "https://snap-access.cn-north-4.myhuaweicloud.com/api/v1",
     "CHAT_API_BASE must be …/api/v1: …/api/v2/chat/completions answers 400 InferHub.APIG.0101.404, …/api/v1 answers 200",
   )
 })
@@ -208,15 +208,72 @@ test("parseModelInfo drops vision models, dedupes, and fills context", () => {
   assert.equal(x.parseModelInfo({ model_id: "Qwen3-VL-235B", model_name: "Qwen3-VL-235B" }, seen), undefined)
   assert.equal(x.parseModelInfo({ model_id: "kimi-k2.6-vl" }, seen), undefined)
   const a = x.parseModelInfo({ model_id: "GLM-5.2", model_name: "GLM-5.2" }, seen)
-  assert.deepEqual(a, { id: "GLM-5.2", name: "GLM-5.2", context: 202752 })
+  assert.deepEqual(a, { id: "GLM-5.2", name: "GLM-5.2", context: 202752, tag: "203K" })
   assert.equal(x.parseModelInfo({ model_id: "GLM-5.2", model_name: "GLM-5.2" }, seen), undefined)
 })
 
 test("parseModelInfo keeps the dated id, and its bare form as another model", () => {
   const seen = new Set()
   const dated = x.parseModelInfo({ model_id: "deepseek-v4-flash-0731", model_name: "deepseek-v4-flash-0731", max_tokens: 131072 }, seen)
-  assert.deepEqual(dated, { id: "deepseek-v4-flash-0731", name: "deepseek-v4-flash", context: 1048576, output: x.MAX_OUTPUT_TOKENS })
-  assert.equal(x.parseModelInfo({ model_id: "deepseek-v4-flash" }, seen).id, "deepseek-v4-flash")
+  assert.deepEqual(dated, { id: "deepseek-v4-flash-0731", name: "deepseek-v4-flash-0731", context: 1_000_000, output: x.MAX_OUTPUT_TOKENS })
+  const bare = x.parseModelInfo({ model_id: "deepseek-v4-flash" }, seen)
+  assert.equal(bare.id, "deepseek-v4-flash")
+  assert.equal(bare.context, 1_000_000)
+  assert.equal(bare.tag, undefined)
+})
+
+test("parseModelInfo：布尔字符串与字段名大小写稳健过滤显式禁用/不可用模型", () => {
+  const seen = new Set()
+  const disabled = [
+    { model_id: "d1", display_enabled: "false" },
+    { model_id: "d2", Display_Enabled: false },
+    { model_id: "d3", display_enabled: " FALSE " },
+    { model_id: "d4", available: "false" },
+    { model_id: "d5", Available: "FALSE" },
+    { model_id: "d6", enabled: "0" },
+    { model_id: "d7", Enabled: false },
+    { model_id: "d8", hidden: "true" },
+    { model_id: "d9", Hidden: true },
+    { model_id: "d10", display_hidden: "TRUE" },
+    { model_id: "d11", status: " DISABLED " },
+    { model_id: "d12", Status: "unavailable" },
+    { model_id: "d13", disabled: "true" },
+    { model_id: "d14", unavailable: true },
+  ]
+  for (const row of disabled) {
+    assert.equal(x.parseModelInfo(row, seen), undefined, JSON.stringify(row))
+  }
+  const kept = x.parseModelInfo(
+    { model_id: "GLM-5.2", model_name: "GLM-5.2", Display_Enabled: "TRUE", Available: true, hidden: "false", enabled: 1 },
+    seen,
+  )
+  assert.equal(kept.id, "GLM-5.2")
+  assert.equal(kept.name, "GLM-5.2")
+})
+
+test("parseAgentModel：own / hidden 字段大小写与字符串布尔稳健", () => {
+  const hiddenCases = [
+    { model_parameters: { model_id: "h1" }, Display_Enabled: "false" },
+    { model_parameters: { model_id: "h2", display_enabled: "False" } },
+    { model_parameters: { model_id: "h3" }, available: "false" },
+    { model_parameters: { model_id: "h4" }, Hidden: "true" },
+    { model_parameters: { model_id: "h5" }, status: "DISABLED" },
+  ]
+  for (const row of hiddenCases) {
+    assert.equal(x.parseAgentModel(row).hidden, true, JSON.stringify(row))
+  }
+  assert.equal(x.parseAgentModel({ model_type: "Custom", model_parameters: { model_id: "o1" } }).own, true)
+  assert.equal(x.parseAgentModel({ Is_Custom_Model: "true", model_parameters: { model_id: "o2" } }).own, true)
+  const visible = x.parseAgentModel({
+    model_name: "Visible",
+    model_parameters: { model_id: "v1" },
+    Display_Enabled: "true",
+    Available: "TRUE",
+    hidden: "false",
+  })
+  assert.equal(visible.hidden, false)
+  assert.equal(visible.own, false)
+  assert.equal(visible.id, "v1")
 })
 
 test("prepareChatBody reshapes a chat into what the gateway accepts and meters", () => {
@@ -238,13 +295,15 @@ test("MAX_OUTPUT_TOKENS pins the /api/v1 output range at 32000", () => {
   // kimi-k3.1-pro, glm-5.3, openpangu-2.0-pro): 32000 answers 200, 32001..32768
   // answer 400 `InferHub.001001005.400` in ~0.3 s. The model catalog's 65536 is
   // the /api/v2 budget; a future edit that swings the clamp back turns this red.
-  assert.equal(x.MAX_OUTPUT_TOKENS, 65_536)
+  assert.equal(x.MAX_OUTPUT_TOKENS, 32_000)
   const big = x.prepareChatBody({ model: "GLM-5.2", messages: [], max_tokens: 65536 })
-  assert.equal(big.body.max_tokens, 65_536)
+  assert.equal(big.body.max_tokens, 32_000)
   const completion = x.prepareChatBody({ model: "GLM-5.2", messages: [], max_completion_tokens: 131072 })
-  assert.equal(completion.body.max_completion_tokens, 65_536)
+  assert.equal(completion.body.max_completion_tokens, 32_000)
   const edge = x.prepareChatBody({ model: "GLM-5.2", messages: [], max_tokens: 32001 })
-  assert.equal(edge.body.max_tokens, 32_001)
+  assert.equal(edge.body.max_tokens, 32_000)
+  const fits = x.prepareChatBody({ model: "GLM-5.2", messages: [], max_tokens: 32000 })
+  assert.equal(fits.body.max_tokens, 32_000)
 })
 
 test("prepareChatBody drops the parameters /api/v1 refuses outright", () => {
@@ -873,8 +932,18 @@ test("plugin exposes config, provider.models, and an oauth auth method", async (
   // The output budget is declared; nothing is called free before the
   // account's own list says so.
   assert.equal(p.models["GLM-5.2"].limit.output, x.MAX_OUTPUT_TOKENS)
+  assert.equal(p.models["GLM-5.2"].limit.context, 202752)
+  assert.equal(p.models["GLM-5.2"].tag, "203K")
   assert.equal(p.models["GLM-5.2"].free, undefined)
+  assert.equal(p.models["glm-5.3-flash"].limit.context, 1_000_000)
+  assert.equal(p.models["glm-5.3-flash"].tag, undefined)
   assert.equal(p.models["glm-5.3-flash"].free, undefined)
+  assert.equal(p.models["GLM-5.1"].limit.context, undefined)
+  assert.equal(p.models["GLM-5.1"].tag, undefined)
+  // Display names include the public id's letters/digits (so magpie does not
+  // print the raw id beside them).
+  assert.match(p.models["deepseek-v4-flash-0731"].name, /0731/)
+  assert.match(p.models["deepseek-v4-pro-0813"].name, /0813/)
 })
 
 const CHAT_URL = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/chat/completions"
@@ -883,8 +952,8 @@ const sseResponse = (text) => new Response(text, { status: 200, headers: { "cont
 const chatInit = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
 const okStream = sse(
   { id: "c1", model: "GLM-5.2", choices: [{ index: 0, delta: { role: "assistant" } }] },
-  { id: "c1", choices: [{ index: 0, delta: { content: "你好" } }] },
-  { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  { id: "c1", model: "GLM-5.2", choices: [{ index: 0, delta: { content: "你好" } }] },
+  { id: "c1", model: "GLM-5.2", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
   "[DONE]",
 )
 const fastRetry = { retryDelays: [1], retryBudgetMs: 2_000 }
@@ -1112,8 +1181,11 @@ test("the old delta shape still folds and still streams untouched", async () => 
   const folded = await (await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: false }))).json()
   assert.equal(folded.choices[0].message.content, "你好")
   const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
-  // Byte for byte: nothing tagged a delta, so nothing is rewritten.
-  assert.equal(await readStream(res), deltaStream)
+  // Every streamed chunk now carries the requested public model id; content is untouched.
+  const events = x.parseSseEvents(await readStream(res))
+  assert.equal(events.length, 3)
+  assert.ok(events.every((ev) => ev.model === "GLM-5.2"))
+  assert.deepEqual(events.map((ev) => ev.choices[0].delta.content ?? ""), ["你", "好", ""])
 })
 
 test("an empty first snapshot keeps the reader waiting, and a later one is the answer", async () => {
@@ -1272,15 +1344,15 @@ test("a streamed tool call names the agent's tool again, whole or in pieces; oth
   const head = sse({ id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { role: "assistant", content: "" } }] })
   const stream = head + sse(
     // whole in one delta
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_a", type: "function", function: { name: cutA, arguments: "" } }] } }] },
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"p":1}' } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_a", type: "function", function: { name: cutA, arguments: "" } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"p":1}' } }] } }] },
     // in three pieces, one across the 55th character
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_b", type: "function", function: { name: cutB.slice(0, 30) } }] } }] },
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { name: cutB.slice(30, 60) } }] } }] },
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { name: cutB.slice(60), arguments: "{}" } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: "call_b", type: "function", function: { name: cutB.slice(0, 30) } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { name: cutB.slice(30, 60) } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 1, function: { name: cutB.slice(60), arguments: "{}" } }] } }] },
     // a tool whose name fits
-    { id: "c3", choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: "call_c", type: "function", function: { name: "read", arguments: "{}" } }] } }] },
-    { id: "c3", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: { tool_calls: [{ index: 2, id: "call_c", type: "function", function: { name: "read", arguments: "{}" } }] } }] },
+    { id: "c3", model: "GLM-5.2", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
     "[DONE]",
   )
   const fetcher = async (url, init) => {
@@ -1303,7 +1375,7 @@ test("a streamed tool call names the agent's tool again, whole or in pieces; oth
   // no cut name reaches the agent; events naming no cut tool are unchanged
   assert.equal(text.includes(cutA) || text.includes(cutB), false)
   assert.ok(text.startsWith(head))
-  assert.ok(text.endsWith('data: {"id":"c3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'))
+  assert.ok(text.endsWith('data: {"id":"c3","model":"GLM-5.2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'))
 })
 
 test("a gateway that repeats a cut name in each delta still gives the agent's name", async () => {
@@ -2371,9 +2443,33 @@ test("provider.models returns the account's live list", async () => {
   const models = await plugin.provider.models(provider, { auth: makeAuth(cred) })
   assert.deepEqual(Object.keys(models).sort(), ["GLM-5.2", "deepseek-v4-flash-0731", "glm-5.3-flash"])
   assert.equal(models["GLM-5.2"].limit.context, 202752)
+  assert.equal(models["GLM-5.2"].tag, "203K")
   assert.equal(models["GLM-5.2"].limit.output, x.MAX_OUTPUT_TOKENS)
   assert.equal(models["GLM-5.2"].free, false)
+  assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
+  assert.equal(models["glm-5.3-flash"].tag, undefined)
   assert.equal(models["deepseek-v4-flash-0731"].free, true)
+  assert.equal(models["deepseek-v4-flash-0731"].limit.context, 1_000_000)
+  assert.match(models["deepseek-v4-flash-0731"].name, /0731/)
+})
+
+test("modelOf merges live/base tags and drops stale K tag at >=1M", async () => {
+  const cred = await makeCred()
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: modelsFetcher([]) })
+  const provider = {
+    models: {
+      "GLM-5.2": { name: "GLM-5.2", tag: "203K · 旧tag" },
+      "glm-5.3-flash": { name: "GLM-5.3 Flash", tag: "203K · 旧tag" },
+      "deepseek-v4-flash-0731": { name: "DeepSeek V4 Flash 0731", tag: "1M · 免费" },
+    },
+  }
+  const models = await plugin.provider.models(provider, { auth: makeAuth(cred) })
+  assert.equal(models["GLM-5.2"].limit.context, 202752)
+  assert.equal(models["GLM-5.2"].tag, "203K · 旧tag", "live 的 203K 与 base 的旧 tag 合并，不重复也不丢信息")
+  assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
+  assert.equal(models["glm-5.3-flash"].tag, "旧tag", ">=1M 去掉旧 K tag，保留其它信息")
+  assert.equal(models["deepseek-v4-flash-0731"].limit.context, 1_000_000)
+  assert.equal(models["deepseek-v4-flash-0731"].tag, "免费", ">=1M 去掉旧 K tag，保留其它信息")
 })
 
 const agentList = { total: 2, agents: [{ agent_id: "a-other", original_id: "DT-Agent" }, { agent_id: "a-code-1", original_id: "CodeAgent" }] }
@@ -2404,7 +2500,9 @@ test("provider.models: free models once claimed, rates and parameters from the C
   assert.equal(models["GLM-5.2"].limit.output, x.MAX_OUTPUT_TOKENS)
   // Only the agent lists it: one more model; a user's own is left out.
   assert.equal(models["glm-5.3"].rate, 0.8)
-  assert.equal(models["glm-5.3"].limit.context, 1048576)
+  assert.equal(models["glm-5.3"].limit.context, 1_000_000)
+  assert.equal(models["glm-5.3"].tag, undefined)
+  assert.equal(models["GLM-5.2"].tag, "203K")
   assert.equal(models["my-own"], undefined)
   // The claim went out signed, and the detail named the CodeAgent's own id.
   const claim = seen.find((s) => s.url === x.BENEFIT_CLAIM_URL)
@@ -2416,6 +2514,230 @@ test("provider.models: free models once claimed, rates and parameters from the C
   assert.equal(seen.filter((s) => s.url === x.BENEFIT_CLAIM_URL).length, 1)
   assert.equal(seen.filter((s) => s.url === x.AGENT_LIST_URL).length, 1)
 })
+
+test("config recomputes stale model limits/tags from the existing config", async () => {
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, {})
+  const config = {
+    provider: {
+      codearts: {
+        models: {
+          "GLM-5.2": { name: "GLM-5.2", limit: { context: 202752, output: 65_536 }, tag: "旧tag" },
+          "glm-5.3-flash": { name: "GLM-5.3 Flash", limit: { context: 1_048_576, output: 65_536 }, tag: "203K · 旧tag" },
+          "GLM-5.1": { name: "GLM-5.1", limit: { context: 0, output: 65_536 }, tag: "原tag" },
+        },
+      },
+    },
+  }
+  await plugin.config(config)
+  const models = config.provider.codearts.models
+  assert.equal(models["GLM-5.2"].limit.context, 202752)
+  assert.equal(models["GLM-5.2"].limit.output, x.MAX_OUTPUT_TOKENS)
+  assert.equal(models["GLM-5.2"].tag, "203K · 旧tag")
+  assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
+  assert.equal(models["glm-5.3-flash"].tag, "旧tag")
+  assert.equal(models["GLM-5.1"].limit.context, undefined)
+  assert.equal(models["GLM-5.1"].limit.output, x.MAX_OUTPUT_TOKENS)
+  assert.equal(models["GLM-5.1"].tag, "原tag")
+})
+
+test("fetchRemoteModels drops hidden/own models from the account's own list", async () => {
+  const gateway = { result: { models: [{ model_id: "glm-5.3-flash" }, { model_id: "hidden-model" }] } }
+  const builtin = { builtinModels: [{ model_id: "GLM-5.2" }, { model_id: "own-model" }] }
+  const agents = { agents: [{ agent_id: "a-code", original_id: "CodeAgent" }] }
+  const detail = {
+    gpts: {
+      models: [
+        { model_name: "GLM-5.3-Flash", model_parameters: { model_id: "glm-5.3-flash" }, display_enabled: false },
+        { model_name: "Own Model", model_type: "custom", model_parameters: { model_id: "own-model" } },
+        { model_name: "Hidden Model", display_enabled: false, model_parameters: { model_id: "hidden-model" } },
+        { model_name: "Live Model", model_parameters: { model_id: "live-model", context_window: 259000, max_tokens: 4096 }, credit: { ratio_display: 1.2 } },
+      ],
+    },
+  }
+  const fetcher = async (url) => {
+    const u = String(url)
+    if (u === x.BENEFIT_CLAIM_URL) return new Response('{"error_code":"0000"}', { status: 200 })
+    if (u === x.AGENT_LIST_URL) return new Response(JSON.stringify(agents), { status: 200 })
+    if (u.startsWith(x.AGENT_DETAIL_URL(""))) return new Response(JSON.stringify(detail), { status: 200 })
+    if (u.includes("opengw")) return new Response(JSON.stringify(gateway), { status: 200 })
+    return new Response(JSON.stringify(builtin), { status: 200 })
+  }
+  const models = await x.fetchRemoteModels(
+    { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" },
+    fetcher,
+  )
+  assert.deepEqual(models.map((m) => m.id).sort(), ["GLM-5.2", "live-model"])
+  const live = models.find((m) => m.id === "live-model")
+  assert.equal(live.context, 259000)
+  assert.equal(live.tag, "259K")
+  assert.equal(live.output, 4096)
+  assert.equal(live.rate, 1.2)
+})
+
+test("fetchRemoteModels 过滤为空也不回退 excluded 的 hidden/own/disabled 模型（mock 复现旧缺陷）", async () => {
+  // 旧实现 filtered 为空时回退 originalModels，会把下面的 hidden/own/disabled
+  // 模型原样放回。修复后过滤为空即保持为空，只放宽账号/套餐门槛、不放过显式禁用。
+  const gateway = {
+    result: {
+      models: [
+        { model_id: "glm-5.3-flash" },
+        { model_id: "hidden-model" },
+        { model_id: "gateway-disabled", Display_Enabled: "false" },
+        { model_id: "gateway-available-off", available: "false" },
+      ],
+    },
+  }
+  const builtin = {
+    builtinModels: [
+      { model_id: "own-model" },
+      { model_id: "available-off-model" },
+    ],
+  }
+  const agents = { agents: [{ agent_id: "a-code", original_id: "CodeAgent" }] }
+  const detail = {
+    gpts: {
+      models: [
+        { model_name: "GLM-5.3-Flash", model_parameters: { model_id: "glm-5.3-flash" }, display_enabled: false },
+        { model_name: "Own Model", model_type: "custom", model_parameters: { model_id: "own-model" } },
+        { model_name: "Hidden Model", Display_Enabled: "false", model_parameters: { model_id: "hidden-model" } },
+        { model_name: "Available Off", model_parameters: { model_id: "available-off-model" }, available: "FALSE" },
+      ],
+    },
+  }
+  const fetcher = async (url) => {
+    const u = String(url)
+    if (u === x.BENEFIT_CLAIM_URL) return new Response('{"error_code":"0000"}', { status: 200 })
+    if (u === x.AGENT_LIST_URL) return new Response(JSON.stringify(agents), { status: 200 })
+    if (u.startsWith(x.AGENT_DETAIL_URL(""))) return new Response(JSON.stringify(detail), { status: 200 })
+    if (u.includes("opengw")) return new Response(JSON.stringify(gateway), { status: 200 })
+    return new Response(JSON.stringify(builtin), { status: 200 })
+  }
+  const models = await x.fetchRemoteModels(
+    { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" },
+    fetcher,
+  )
+  assert.deepEqual(models, [], "过滤为空时不能把 hidden/own/disabled 模型放回")
+
+  // plugin.provider.models 级：远端过滤为空时，lastGood / 静态表回退都不能把显式禁用模型重新列出
+  const cred = await makeCred()
+  const goodGateway = { result: { models: [{ model_id: "glm-5.3-flash" }] } }
+  const goodBuiltin = { builtinModels: [{ model_id: "GLM-5.2" }] }
+  const closedGateway = { result: { models: [{ model_id: "glm-5.3-flash", Display_Enabled: "FALSE" }] } }
+  const closedBuiltin = { builtinModels: [{ model_id: "GLM-5.2", display_enabled: "false" }] }
+  let clock = 3_000_000
+  let closed = false
+  let chatHits = 0
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, {
+    now: () => clock,
+    modelsCacheTtlMs: 60_000,
+    fetch: async (url) => {
+      const u = String(url)
+      if (u === x.BENEFIT_CLAIM_URL) return new Response('{"error_code":"0000"}', { status: 200 })
+      if (u === x.AGENT_LIST_URL) return new Response(JSON.stringify({ total: 0, agents: [] }), { status: 200 })
+      if (u.startsWith(x.AGENT_DETAIL_URL(""))) return new Response(JSON.stringify({ gpts: { models: [] } }), { status: 200 })
+      if (u.includes("opengw")) return new Response(JSON.stringify(closed ? closedGateway : goodGateway), { status: 200 })
+      if (u === x.SNAP_MODEL_BUILTIN_URL) return new Response(JSON.stringify(closed ? closedBuiltin : goodBuiltin), { status: 200 })
+      if (u === CHAT_URL) {
+        chatHits += 1
+        return sseResponse(okStream)
+      }
+      return new Response("{}", { status: 200 })
+    },
+  })
+  const provider = {
+    models: {
+      "GLM-5.2": { name: "GLM-5.2" },
+      "glm-5.3-flash": { name: "GLM-5.3 Flash" },
+      "GLM-5.1": { name: "GLM-5.1" },
+    },
+  }
+  const first = await plugin.provider.models(provider, { auth: makeAuth(cred) })
+  assert.ok(first["GLM-5.2"] && first["glm-5.3-flash"], "先建立 lastGood")
+  clock += 61_000
+  closed = true
+  const second = await plugin.provider.models(provider, { auth: makeAuth(cred) })
+  assert.equal(second["GLM-5.2"], undefined, "lastGood/静态表不能把显式禁用模型重新列出")
+  assert.equal(second["glm-5.3-flash"], undefined, "display_enabled:false 大小写稳健")
+  assert.ok(second["GLM-5.1"], "未禁用的静态兜底模型保留")
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const blocked = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
+  assert.equal(blocked.status, 400, "loader 本地拒绝显式禁用模型")
+  assert.equal((await blocked.json()).error.code, "model_not_found")
+  assert.equal(chatHits, 0, "禁用模型未发往上游")
+  const allowed = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.1", messages: [] }))
+  assert.equal(allowed.status, 200)
+  assert.equal(chatHits, 1, "未禁用的模型照常发上游")
+})
+
+test("fetchRemoteModels 显式禁用模型永不列出（即使不是过滤为空）", async () => {
+  const gateway = {
+    result: {
+      models: [
+        { model_id: "glm-5.3-flash" },
+        { model_id: "disabled-gateway", display_enabled: "false" },
+      ],
+    },
+  }
+  const builtin = {
+    builtinModels: [
+      { model_id: "GLM-5.2", Display_Enabled: "TRUE" },
+      { model_id: "off-builtin", Available: "false" },
+    ],
+  }
+  const fetcher = async (url) => {
+    const u = String(url)
+    if (u === x.BENEFIT_CLAIM_URL) return new Response('{"error_code":"0000"}', { status: 200 })
+    if (u === x.AGENT_LIST_URL) return new Response(JSON.stringify({ total: 0, agents: [] }), { status: 200 })
+    if (u.startsWith(x.AGENT_DETAIL_URL(""))) return new Response(JSON.stringify({ gpts: { models: [] } }), { status: 200 })
+    if (u.includes("opengw")) return new Response(JSON.stringify(gateway), { status: 200 })
+    return new Response(JSON.stringify(builtin), { status: 200 })
+  }
+  const models = await x.fetchRemoteModels(
+    { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" },
+    fetcher,
+  )
+  assert.deepEqual(models.map((m) => m.id).sort(), ["GLM-5.2", "glm-5.3-flash"])
+})
+
+test("provider.models: a benefit vetoed by noBenefit keeps its agent rate", async () => {
+  const cred = await makeCred()
+  const gateway = { result: { models: [{ model_id: "GLM-5.2", model_name: "GLM-5.2" }] } }
+  const builtin = { builtinModels: [{ model_id: "GLM-5.2", model_name: "GLM-5.2" }] }
+  const agents = { agents: [{ agent_id: "a-code", original_id: "CodeAgent" }] }
+  const detail = {
+    gpts: {
+      models: [
+        { model_name: "GLM-5.2", model_parameters: { model_id: "GLM-5.2", context_window: 202752 }, credit: { ratio_display: 1.5 } },
+      ],
+    },
+  }
+  let chats = 0
+  const fetcher = async (url, init) => {
+    const u = String(url)
+    if (u === x.BENEFIT_CLAIM_URL) return new Response('{"error_code":"0000"}', { status: 200 })
+    if (u === x.AGENT_LIST_URL) return new Response(JSON.stringify(agents), { status: 200 })
+    if (u.startsWith(x.AGENT_DETAIL_URL(""))) return new Response(JSON.stringify(detail), { status: 200 })
+    if (u.includes("opengw")) return new Response(JSON.stringify(gateway), { status: 200 })
+    if (u !== CHAT_URL) return new Response(JSON.stringify(builtin), { status: 200 })
+    chats += 1
+    if (chats === 1) {
+      return sseResponse(sse({ error_code: "InferHub.4004.200", error_msg: "benefit not found" }))
+    }
+    return sseResponse(okStream)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const before = await plugin.provider.models({ models: {} }, { auth: makeAuth(cred) })
+  assert.equal(before["GLM-5.2"].free, true)
+  assert.equal(before["GLM-5.2"].rate, undefined)
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
+  assert.equal(res.status, 200)
+  const after = await plugin.provider.models({ models: {} }, { auth: makeAuth(cred) })
+  assert.equal(after["GLM-5.2"].free, false)
+  assert.equal(after["GLM-5.2"].rate, 1.5)
+  assert.equal(after["GLM-5.2"].tag, "203K")
+})
+
 
 test("the model list comes from the main agent: original_id build, then CodeAgent, then the IDE's id", async () => {
   const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
@@ -2449,7 +2771,8 @@ test("the model list comes from the main agent: original_id build, then CodeAgen
   // No agent list at all: the IDE's own id for the main agent.
   r = await run(undefined, (id) => (id === "a8bcb36232554267a5142361cc25a393" ? glm : []))
   assert.deepEqual(r.asked, ["a8bcb36232554267a5142361cc25a393"])
-  assert.equal(r.models[0].context, 1048576)
+  assert.equal(r.models[0].context, 1_000_000)
+  assert.equal(r.models[0].tag, undefined)
 })
 
 test("a benefit the account can't claim: no free models, and no benefit header", async () => {
@@ -3078,137 +3401,3 @@ test("a sign-in names the account by its URN while the card shows the phone (rev
   assert.equal(out.accountId, urn)
   assert.equal(JSON.parse(out.access).user_phone, "138****8000")
 })
-
-// ═══════════════════════════════════════════════════════════════════════════
-// OfficeAce — the package's second provider, served from the same Huawei Cloud
-// sign-in. These tests are about the two records of one account: the one
-// `officeace-auth` already wrote, the one a sign-in writes for both providers,
-// and the renewal that must not spend one refresh token twice.
-// ═══════════════════════════════════════════════════════════════════════════
-
-const oaB64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
-
-/** The refresh token of one Huawei Cloud account: a JWT whose `user_profile` names it. */
-const oaRefreshToken = (claims = {}) =>
-  `h.${oaB64u({ user_profile: JSON.stringify({ principal_urn: "iam::d1:user:hw1", principal_id: "pid-oa", account_id: "0123456789abcdef0123456789abcdef", ...claims }) })}.s`
-
-/**
- * A record exactly as the `officeace-auth` package stored it — the shape magpie
- * keeps in `plugin-auth.json` under key `officeace`. Values are fake; the field
- * names are the ones that package wrote.
- */
-async function officeAceAuthRecord(overrides = {}, identity = "iam::d1:user:hw1") {
-  const keyPair = await x.generateDpopKeyPair()
-  // The identity is the one the refresh token's claim names: one per test, so a
-  // rates or MaaS read one test made is never taken for another's.
-  const refresh = oaRefreshToken({ principal_urn: identity })
-  const credential = {
-    modelAppKey: "app-key",
-    modelAppSecret: "app-secret",
-    maasBaseUrl: "",
-    access: "AK-TEST-0001",
-    secret: "SK-TEST-0001",
-    securityToken: "ST-LEGACY",
-    projectId: "",
-    expiresAt: "2031-01-01T00:00:00Z",
-    refreshToken: refresh,
-    codeVerifier: "verifier",
-    dpopPrivateJwk: keyPair.privateKeyJwk,
-    accountId: "0123456789abcdef0123456789abcdef",
-    user_phone: "138****8000",
-    ...overrides,
-  }
-  return {
-    credential,
-    record: {
-      type: "oauth",
-      access: JSON.stringify(credential),
-      refresh,
-      expires: Date.parse("2031-01-01T00:00:00Z"),
-      accountId: "138****8000",
-      uid: identity,
-    },
-  }
-}
-
-/** What the subscription endpoint answers: a plan, a trial, an expired plan, a bonus. */
-const officeAceSubscriptionBody = () => ({
-  domain_id: "0123456789abcdef0123456789abcdef",
-  subscribe_status: "SUBSCRIBED",
-  skus: [
-    {
-      sku_code: "officeace_personal_trial.trial",
-      sku_name: "个人体验版",
-      quotas: [{ sku_attr_code: "officeace_points", sku_value: 500, current_value: 0, expired_time: "" }],
-    },
-    {
-      sku_code: "officeace_personal_monthly",
-      sku_name: "个人版",
-      quotas: [{ sku_attr_code: "officeace_points", sku_value: 4000, current_value: 1780, expired_time: "2031-01-01T00:00:00Z" }],
-    },
-    {
-      sku_code: "officeace_personal_old",
-      sku_name: "旧套餐",
-      quotas: [{ sku_attr_code: "officeace_points", sku_value: 100, current_value: 100, expired_time: "2020-01-01T00:00:00Z" }],
-    },
-  ],
-  bonus_skus: [{ activity_name: "新用户专属福利", points: 4000, current_value: 1780, expired_time: "2031-01-01T00:00:00Z" }],
-})
-
-/** A fetcher that records every call and lets the test answer any URL. */
-function oaFetcher(answer) {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), headers: new Headers(init.headers ?? {}), body: init.body })
-    const made = answer ? answer(String(url), init) : undefined
-    return made ?? new Response("{}", { status: 200 })
-  }
-  return { fetcher, seen }
-}
-
-const oaClient = (calls = []) => ({
-  app: { log: async () => {} },
-  auth: {
-    set: async (opts) => {
-      calls.push(opts)
-      return { data: true }
-    },
-  },
-})
-
-/** The catalog the registry answers: 26 entries, most of them un-callable. */
-const oaCatalogBody = () => ({
-  data: [
-    { id: "glm-5.3", name: "GLM-5.3" },
-    { id: "kimi-k3", name: "Kimi-K3" },
-    { id: "deepseek-v4.1-flash-0930", name: "DeepSeek-V4.1-Flash" },
-    { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
-    { id: "deepseek-v4.1-flash-bnt", name: "DeepSeek-V4.1-Flash-BNT" },
-    { id: "deepseek-v4-pro", name: "DeepSeek-V4-Pro" },
-  ],
-})
-
-/** The billable list: names with the trailing newline the vendor writes. */
-const oaRatesBody = () => ({
-  models: [
-    { model_name: "glm-5.3\n", cost_coefficient: 0.18 },
-    { model_name: "kimi-k3", cost_coefficient: 1 },
-    { model_name: "deepseek-v4.1-flash-0930", cost_coefficient: 1.5 },
-    { model_name: "deepseek-v4.1-flash-1017", cost_coefficient: 0.1 },
-    { model_name: "glm-5", cost_coefficient: 0.5 },
-  ],
-})
-
-/** The account's MaaS credentials, as the CLAW permission check answers them. */
-const oaMaasAnswer = (key = "app-key", secret = "app-secret") =>
-  new Response(
-    JSON.stringify({
-      subscription: {
-        model_info: { model_auth_info: { model_app_key: key, model_app_secret: secret }, model_api_url_base: "" },
-      },
-    }),
-    { status: 200 },
-  )
-
-// ---- the migration path: an officeace-auth record keeps working ------------
-

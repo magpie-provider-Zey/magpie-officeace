@@ -100,18 +100,20 @@ export const EXPIRY_LEAD_MS = 10 * 60 * 1000
 /** 倍率缓存时长 */
 export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
 
-/** 未登录时的兜底模型表（实测 /v2/models 有 11 个，这里列常用的 10 个）*/
+/**
+ * 未登录时的兜底模型表：只列计费清单里已知真实可用的 7 个 id（2026-10-26 实测）。
+ *
+ * ⚠ 上游目录只有 id/name，没有上下文与输出元数据，所以这里不写 limit，
+ *   也不猜 1M/128K；登录后以账号自己的计费清单与目录为准。
+ */
 export const FALLBACK_MODELS = {
-  "glm-5.3": { name: "GLM-5.3", limit: { context: 1_000_000, output: 128_000 } },
-  "glm-5.2": { name: "GLM-5.2", limit: { context: 1_000_000, output: 128_000 } },
-  "glm-5.1": { name: "GLM-5.1", limit: { context: 1_000_000, output: 128_000 } },
-  "deepseek-v4": { name: "DeepSeek-V4", limit: { context: 1_000_000, output: 128_000 } },
-  "deepseek-v4.1": { name: "DeepSeek-V4.1", limit: { context: 1_000_000, output: 128_000 } },
-  "qwen3-30b": { name: "Qwen3 30B", limit: { context: 1_000_000, output: 128_000 } },
-  "qwen3-32b": { name: "Qwen3 32B", limit: { context: 1_000_000, output: 128_000 } },
-  "kimi-k2.6": { name: "Kimi-K2.6", limit: { context: 1_000_000, output: 128_000 } },
-  "pangu-2.0-pro": { name: "盘古 2.0 Pro", limit: { context: 1_000_000, output: 128_000 } },
-  "pangu-2.0-flash": { name: "盘古 2.0 Flash", limit: { context: 1_000_000, output: 128_000 } },
+  "glm-5.3-flash": { name: "GLM-5.3 Flash" },
+  "deepseek-v4.1-flash": { name: "DeepSeek-V4.1-Flash" },
+  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731" },
+  "glm-5.1": { name: "GLM-5.1" },
+  "glm-5.2": { name: "GLM-5.2" },
+  "glm-5.3": { name: "GLM-5.3" },
+  "kimi-k3": { name: "Kimi-K3" },
 }
 
 /**

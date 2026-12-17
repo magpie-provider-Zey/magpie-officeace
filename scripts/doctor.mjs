@@ -113,10 +113,22 @@ export async function runDoctor({
       add(typeof codearts?.auth?.refresh === "function" && typeof codearts?.auth?.checkin === "function", "CodeArts auth.refresh/checkin 存在", "钩子缺失")
       const officeCfg = {}
       await office.config(officeCfg)
-      add(Object.keys(officeCfg.provider?.officeace?.models ?? {}).length === 10, "OfficeAce 静态配置 10 个模型", "静态模型表缺失")
+      const officeModels = officeCfg.provider?.officeace?.models ?? {}
+      add(Object.keys(officeModels).length === 7, "OfficeAce 静态配置 7 个已知可计费模型", "静态模型表缺失或数量不符")
+      const officeNameOk = Object.values(officeModels).every((m) => {
+        const key = (v) => String(v ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "")
+        return key(m?.name).includes(key(m?.id))
+      })
+      add(officeNameOk, "OfficeAce 静态模型显示名包含公开 id 字母数字", "显示名会触发 raw id 暴露")
+      const officeNoGuess = Object.values(officeModels).every((m) => m?.limit === undefined && m?.tag === undefined)
+      add(officeNoGuess, "OfficeAce 静态模型不写猜测的上下文/输出", "上游无上下文来源时不能猜 1M/128K")
       const codeCfg = {}
       await codearts.config(codeCfg)
-      add(Object.keys(codeCfg.provider?.codearts?.models ?? {}).length >= 8, "CodeArts 静态配置至少 8 个模型", "静态模型表缺失")
+      const codeModels = codeCfg.provider?.codearts?.models ?? {}
+      add(Object.keys(codeModels).length >= 8, "CodeArts 静态配置至少 8 个模型", "静态模型表缺失")
+      add(codeModels["GLM-5.2"]?.limit?.context === 202752 && codeModels["GLM-5.2"]?.tag === "203K", "CodeArts <1M 保留真实 context 并带 K tag（203K）", JSON.stringify(codeModels["GLM-5.2"]?.limit ?? {}))
+      add(codeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && codeModels["glm-5.3-flash"]?.tag === undefined, "CodeArts >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(codeModels["glm-5.3-flash"] ?? {}))
+      add(codeModels["GLM-5.1"]?.limit?.context === undefined, "CodeArts 无真实 context 的模型不写 context", JSON.stringify(codeModels["GLM-5.1"]?.limit ?? {}))
       add(codearts.auth.maxConcurrency <= 3 && codearts.auth.maxConcurrency >= 1, "CodeArts maxConcurrency 不超过供应商 3 会话", String(codearts.auth.maxConcurrency))
       add(codearts.auth.methods.length === 1 && codearts.auth.methods[0].type === "oauth", "CodeArts 登录方式为 OAuth", "methods 不符合")
     } catch (error) {
@@ -156,7 +168,8 @@ export async function runDoctor({
       const mod = await import(pathToFileURL(join(root, "src", "codearts", "index.mjs")).href)
       const x = mod._internal
       add(x.echoedModelOf("GLM-5.2", "codearts/GLM-5.2") === "codearts/GLM-5.2", "echoedModelOf 等价回显", "回显规则异常")
-      add(x.echoedModelOf("other-model", "GLM-5.2") === null, "echoedModelOf 未知值透传", "未知模型不应被改写")
+      add(x.echoedModelOf("other-model", "GLM-5.2") === "GLM-5.2", "echoedModelOf 未知/raw id 也统一回显请求公开 id", "未知模型不应透传 raw id")
+      add(x.echoedModelOf("deepseek-v4-flash", "deepseek-v4-flash-0731") === "deepseek-v4-flash-0731", "echoedModelOf 日期别名归一到请求 id", "日期别名 raw id 泄漏")
       add(x.retryAfterMsOf("120") === 120000, "retryAfterMsOf 秒数解析", String(x.retryAfterMsOf("120")))
       const dateMs = x.retryAfterMsOf(new Date(now() + 90_000).toUTCString(), now())
       add(dateMs >= 89_000 && dateMs <= 91_000, "retryAfterMsOf HTTP 日期解析", String(dateMs))

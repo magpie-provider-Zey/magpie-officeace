@@ -17,13 +17,15 @@ github:MYCF711/magpie-officeace (OfficeAce 0.1.7)  on
 
 ---
 
-## 这个插件只做一件事
+## 对话转发做什么
 
 OfficeAce 的 `/v2` 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 而 magpie 底下的 AI SDK 只会发 `Bearer` ——
 
-插件把 `Bearer` 改写成 `Basic`，把 `officeace/<id>` 还原成厂商 id，别的原样转发。
-**上游本来就是 OpenAI 协议，没有协议转换。**
+插件把 `Bearer` 改写成 `Basic`，把 `officeace/<id>` 还原成厂商 id；成功响应里的
+`model` 统一回显为请求的公开模型 id（JSON / SSE，缺 `content-type` 时按内容嗅探
+SSE/JSON，纯文本原样透传且不追加 `[DONE]`）。**上游本来就是 OpenAI 协议，
+没有协议转换。**
 
 ---
 
@@ -37,7 +39,7 @@ OfficeAce 的 `/v2` 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 | ④ | `auth.loader(getAuth, provider)` | 请求接管（Bearer → Basic）|
 | ⑤ | `auth.usage(getAuth, provider)` | 订阅积分分桶 |
 | ⑥ | `auth.checkin(getAuth, provider)` | 每日签到（**开关与按钮由宿主提供**；插件只做一次领取，不写定时器）|
-| ⑦ | `provider.models(provider, {auth})` | 每账号目录（失败回退静态表）|
+| ⑦ | `provider.models(provider, {auth})` | 每账号目录（无倍率/零交集回退当前账号原目录，剔除不可用；原目录也空才回退静态表）|
 | ⑧ | `"chat.headers"(input, output)` | 会话保持 |
 | ⑨ | `accountId` / `uid` / `icon` / `maxConcurrency` | 卡片显示名（手机号，IAM 读一次，打码 `138****8000`）/ 身份（华为云 domain id）/ 图标 / 并发 3。取不到手机号才回落到 domain id |
 
@@ -182,14 +184,25 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进 7 条。
 
-### 能力字段是声明，不是探测
+### 能力字段：只写有真实来源的值
 
 上游目录**只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
-所以 `modelEntry()` 里的 `context: 1M` / `output: 128K` / `toolcall: true` /
-`reasoning: true` / `image: false` 是按已知信息**声明**的值 ——
-其中工具调用与推理链有实测支撑，上下文窗口是保守声明。
+所以 OfficeAce 不再用 `context: 1M` / `output: 128K` 这种猜测值兜底：
+`src/model-limits.mjs` 只在目录条目带真实 `context_length` / `max_input_tokens` /
+`max_tokens` 时才写 `limit`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` /
+`reasoning: true` 写。
 
-改这里要注意：报大了会让用户拿超长上下文去撞上限，报小了白白浪费。
+上下文与 tag 规则（与 magpie 前端 `app.js` 对齐）：
+
+- 真实上下文 >= 1,000,000：`limit.context = 1,000,000`，前端 `ctxShort` 显示 `1M`（不写
+  1,048,576，否则会显示成 `1.0M`）；不保留上下文 tag。
+- 0 < 真实上下文 < 1,000,000：保留真实 `limit.context`，写模型 tag
+  `Math.round(context/1000)+"K"`（如 `203K`、`259K`）；前端只给 >= 1e6 画上下文徽章，
+  这里用 tag 补显示。
+- 已有其它 tag：合并为 `203K · 原tag`（或紧凑 `203K·原tag`），总长 <= 16 字；放不下才截断
+  原 tag 并保留上下文 K 值。CodeArts `modelOf` 会合并 live 与 base 两边的 tag 并去掉其中的
+  上下文 K/M 标记，不会用 live tag 覆盖 base tag。
+- 没有真实上下文：不写 `limit.context`，不猜；旧的上下文 tag 在重算时移除。
 
 ### 实测调不通的注册表占位 id
 
@@ -218,13 +231,18 @@ Basic 凭据回 `400 ModelArts.81002`。
 > 实测复现：`liveModels(rows, base, new Map())` → 26 条，其中 4 条调不通。
 
 ⇒ 语义约定：返回**非空**表 = 拿到了权威清单；返回**空**表 = 从来没拿到过。
-失败也不清空缓存，且重置计时（20 分钟内不重复打失败的上游）。
+失败也不清空该账号的缓存，且重置计时（20 分钟内不重复打失败的上游）。
+
+缓存按账号分区：key 由账号身份（`accountId` / `refreshToken` / `modelAppKey`）与推理域组成。
+A 账号的计费清单、`keepStale` 旧表都不会被 B 账号复用；失败且没有旧表时返回空表，
+由调用方回退当前账号原目录（仍剔除已知必 404 的 id）。
 
 其它实测形状：
 
 - 上游 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 `trim`
 - 响应是 snake_case（`model_name` / `cost_coefficient`），兼容 camelCase
-- `x1` 不标（全默认倍率没有信息量），只标非 1 的
+- 倍率写进 `model.rate`，不再拼进显示名；静态无倍率时不猜倍率
+- 无倍率表 / 零交集：回退当前账号原目录（`liveModels(rows, base, null)`），不退回静态表
 
 ### 聊天参数：/api/v1 的生成前三族校验（2026-11-13 实测）
 
@@ -300,7 +318,7 @@ Basic 凭据回 `400 ModelArts.81002`。
 上游当前会发 `object: "chat.completion"` 的 chunk，`choices[].text` 每次都是**截至目前的全文**，
 而不是本块新增内容。直接拼接会重复全文；旧代码只读 `delta`，会把正常回答折成 `content:""`。
 因此 `completionFromChunks` 对每个 choice 只取相对上一快照的新增后缀，非前缀时整体替换；
-流式转发则由 `snapshotToDeltaStream` 改成标准 `delta.content` 增量。已有 `delta` 的旧形状逐字节透传。
+流式转发则由 `snapshotToDeltaStream` 改成标准 `delta.content` 增量。已有 `delta` 的旧形状保留内容字段；`model` 统一回显为请求公开 id（缺失时按 choices 事件补齐）。
 这里只接入 PR #35 的快照部分，**不采用**其旧版 `normalizeMessages` / tool 结果改 user 的改动。
 
 ---
@@ -479,11 +497,15 @@ m quota
 
 ### SSE 回显、reasoning 与超时
 
-- `echoedModelOf(upstreamModel, requestedModel)`：仅当上游 model 与请求 id/去掉 `codearts/` 前缀后的 id 相同，
-  或等于目录中该模型的显示名 / prettify 形式时，改写为请求原字符串；未知值或日期别名（如
-  `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）原样透传。流式每个事件、折叠 JSON 与 `completionFromChunks` 共用该规则。
+- `echoedModelOf(upstreamModel, requestedModel)`：成功响应里的任何上游 model（未知值、大小写不同、
+  日期别名如 `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）一律改写为请求的公开模型 id，
+  不泄漏 raw id；只有上游/请求值缺失时返回 `null`。流式每个事件、折叠 JSON 与
+  `completionFromChunks` 共用该规则；流式事件缺 `model` 时，带 `choices` 的事件也补请求 id。
+- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；成功 JSON 与 SSE（逐事件、
+  跨 chunk、多行 data、CRLF）统一改写为公开 id，并删除旧的 `content-length` / `content-encoding`；
+  错误响应保持原样。
 - `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`
-  拼接后解析并重发单行；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
+  拼接后解析并重发单行；改写 model 或折叠多行 data 时只重写 data 行，同块的 `event:` / `id:` / `retry:` / 注释行按原顺序与行尾保留；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
 - `doubleWriteReasoning`：非空 `reasoning_content` 与 `reasoning` 同时写；折叠 message 同样双写。
 - `parseSseEvents` 同步支持多行 `data:`。
 - 首包用 `fetchWithFirstByteTimeout`（Promise.race + AbortController，调用方 abort 仍为 AbortError），响应体用

@@ -46,35 +46,43 @@ const okStream = sse(
 
 // ---- 1. 回显规则 ------------------------------------------------------------
 
-test("echoedModelOf：仅等价/已知回声回显请求 id，未知模型透传", () => {
+test("echoedModelOf：成功响应统一回显请求公开 id（含未知/大小写/日期别名）", () => {
   assert.equal(x.echoedModelOf("GLM-5.2", "codearts/GLM-5.2"), "codearts/GLM-5.2")
   assert.equal(x.echoedModelOf("GLM-5.2", "GLM-5.2"), "GLM-5.2")
   assert.equal(x.echoedModelOf("DeepSeek V4.1 Flash", "deepseek-v4.1-flash"), "deepseek-v4.1-flash")
-  assert.equal(x.echoedModelOf("mystery-model", "GLM-5.2"), null)
-  assert.equal(x.echoedModelOf("deepseek-v4-flash", "deepseek-v4-flash-0731"), null, "日期别名不是同一计费模型，不能改写")
+  assert.equal(x.echoedModelOf("mystery-model", "GLM-5.2"), "GLM-5.2")
+  assert.equal(x.echoedModelOf("deepseek-v4-flash", "deepseek-v4-flash-0731"), "deepseek-v4-flash-0731", "日期别名 raw id 不能透传")
+  assert.equal(x.echoedModelOf("Kimi-K3", "kimi-k3"), "kimi-k3")
+  assert.equal(x.echoedModelOf("GLM-5.3", "glm-5.3"), "glm-5.3")
   assert.equal(x.echoedModelOf("", "GLM-5.2"), null)
   assert.equal(x.echoedModelOf(null, "GLM-5.2"), null)
 })
 
-test("流式 model：等价回声改写为请求 id，未知上游 model 原样透传", async () => {
+test("流式 model：所有上游 model（含未知/大小写/日期别名）统一改写为请求 id", async () => {
   const stream = sse(
     { id: "c1", model: "GLM-5.2", choices: [{ index: 0, delta: { content: "a" } }] },
     { id: "c1", model: "mystery-model", choices: [{ index: 0, delta: { content: "b" } }] },
-    { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    { id: "c1", model: "Kimi-K3", choices: [{ index: 0, delta: { content: "c" } }] },
+    { id: "c1", choices: [{ index: 0, delta: { content: "d" } }] },
+    { id: "c1", model: "deepseek-v4-flash", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } },
     "[DONE]",
   )
   const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => sseResponse(stream) })
   const loaded = await plugin.auth.loader(async () => makeAuth())
-  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "codearts/GLM-5.2", messages: [], stream: true }))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "codearts/deepseek-v4-flash-0731", messages: [], stream: true }))
   const events = x.parseSseEvents(await readText(res))
-  assert.equal(events[0].model, "codearts/GLM-5.2")
-  assert.equal(events[1].model, "mystery-model")
+  assert.equal(events.length, 5)
+  for (const ev of events) assert.equal(ev.model, "codearts/deepseek-v4-flash-0731")
+  assert.deepEqual(events.map((ev) => ev.choices[0].delta.content ?? ""), ["a", "b", "c", "d", ""])
+  assert.deepEqual(events[4].usage, { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 })
 })
 
-test("折叠 JSON model：等价回显改写，未知透传", async () => {
+test("折叠 JSON model：统一改写为请求 id，缺失 model 时也补齐", async () => {
   const run = async (upstreamModel) => {
+    const first = { id: "c1", choices: [{ index: 0, delta: { content: "答" } }] }
+    if (upstreamModel !== undefined) first.model = upstreamModel
     const stream = sse(
-      { id: "c1", model: upstreamModel, choices: [{ index: 0, delta: { content: "答" } }] },
+      first,
       { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
       "[DONE]",
     )
@@ -84,7 +92,9 @@ test("折叠 JSON model：等价回显改写，未知透传", async () => {
     return (await res.json()).model
   }
   assert.equal(await run("GLM-5.2"), "codearts/GLM-5.2")
-  assert.equal(await run("other-real-model"), "other-real-model")
+  assert.equal(await run("other-real-model"), "codearts/GLM-5.2")
+  assert.equal(await run("deepseek-v4-flash"), "codearts/GLM-5.2")
+  assert.equal(await run(undefined), "codearts/GLM-5.2")
 })
 
 // ---- 2. reasoning 双写 ------------------------------------------------------
@@ -152,7 +162,7 @@ test("SSE：未改动的事件逐字节保留 LF / CRLF / 空行", async () => {
   const raw =
     'data: {"id":"c1","model":"GLM-5.2","choices":[{"index":0,"delta":{"content":"a"}}]}\r\n' +
     "\r\n" +
-    'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"b"}}]}\r\n' +
+    'data: {"id":"c1","model":"GLM-5.2","choices":[{"index":0,"delta":{"content":"b"}}]}\r\n' +
     "\r\n" +
     "data: [DONE]\r\n\r\n"
   const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => sseResponse(raw) })
@@ -199,6 +209,77 @@ test("SSE：上游未发 [DONE] 时补齐；parseSseEvents 支持多行 data", a
   const text = await readText(res)
   assert.ok(text.endsWith("data: [DONE]\n\n"))
   assert.equal(x.parseSseEvents(text)[0].choices[0].delta.content, "尾")
+})
+
+test("SSE：改写 model 与折叠多行 data 时保留同块的 event:/id:/retry:/注释行", async () => {
+  const raw =
+    "event: message\r\n" +
+    "id: 41\r\n" +
+    "retry: 1500\r\n" +
+    ": keep me\r\n" +
+    'data: {"id":"c1","model":"GLM-5.2",\r\n' +
+    'data: "choices":[{"index":0,"delta":{"reasoning":"想"}}]}\r\n' +
+    "\r\n" +
+    "event: message\n" +
+    "id: 42\n" +
+    'data: {"id":"c1","model":"GLM-5.2","choices":[{"index":0,"delta":{"content":"答"}}]}\n' +
+    "\n" +
+    "data: [DONE]\n\n"
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(raw))
+      controller.close()
+    },
+  })
+  const out = await readText(new Response(x.normalizeSseStream(body, "codearts/GLM-5.2")))
+  assert.ok(out.includes("event: message\r\nid: 41\r\nretry: 1500\r\n: keep me\r\n"), "非 data 行按原顺序与 CRLF 保留")
+  assert.ok(out.includes("event: message\nid: 42\n"))
+  assert.equal(out.includes('\ndata: "choices"'), false, "多行 data 折叠为单行")
+  const blocks = out.split(/\r?\n\r?\n/).filter((b) => b.trim())
+  assert.equal(blocks.length, 3)
+  const firstLines = blocks[0].split(/\r?\n/)
+  assert.deepEqual(firstLines.slice(0, 4), ["event: message", "id: 41", "retry: 1500", ": keep me"])
+  assert.ok(firstLines[4].startsWith("data: "), "data 行留在原位置")
+  const first = JSON.parse(firstLines[4].slice(5).trim())
+  assert.equal(first.model, "codearts/GLM-5.2")
+  assert.equal(first.choices[0].delta.reasoning_content, "想")
+  assert.equal(first.choices[0].delta.reasoning, "想")
+  const secondLines = blocks[1].split(/\r?\n/)
+  assert.deepEqual(secondLines.slice(0, 2), ["event: message", "id: 42"])
+  const second = JSON.parse(secondLines[2].slice(5).trim())
+  assert.equal(second.model, "codearts/GLM-5.2")
+  assert.equal(second.choices[0].delta.content, "答")
+  assert.ok(blocks[2].startsWith("data: [DONE]"))
+})
+
+test("SSE：流结束（EOF）时末尾无空行的事件块仍输出并关闭，不永久挂起", { timeout: 5000 }, async () => {
+  const enc = new TextEncoder()
+  const firstLine = 'data: {"id":"c1","model":"raw-id","choices":[{"index":0,"delta":{"content":"一"}}]}\n'
+  for (const [label, tail] of [
+    ["data 行后只有单个换行、无末尾空行", 'data: {"id":"c1","model":"raw-id","choices":[{"index":0,"delta":{"content":"末"}}]}\n'],
+    ["末尾完全没有换行", 'data: {"id":"c1","model":"raw-id","choices":[{"index":0,"delta":{"content":"末"}}]}'],
+    ["CRLF 单换行结尾", 'data: {"id":"c1","model":"raw-id","choices":[{"index":0,"delta":{"content":"末"}}]}\r\n'],
+  ]) {
+    // async pull 源，且首块只有 data 行、没有空行：旧实现 `if (advanced) return`
+    // 在没产出任何事件边界时返回，pull 不会被再次调用，会挂起直到超时。
+    const chunks = [firstLine, `\n${tail}`]
+    let index = 0
+    const body = new ReadableStream({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        if (index >= chunks.length) {
+          controller.close()
+          return
+        }
+        controller.enqueue(enc.encode(chunks[index++]))
+      },
+    })
+    const out = await readText(new Response(x.normalizeSseStream(body, "codearts/GLM-5.2")))
+    const events = x.parseSseEvents(out)
+    assert.deepEqual(events.map((ev) => ev.choices[0].delta.content), ["一", "末"], label)
+    assert.ok(events.every((ev) => ev.model === "codearts/GLM-5.2"), `${label}：model 归一为请求公开 id`)
+    assert.ok(/data: \[DONE\]\r?\n\r?\n$/.test(out), `${label}：补齐 [DONE] 并正常结束`)
+  }
 })
 
 // ---- 4. 首包 / 空闲超时与重试边界 ------------------------------------------

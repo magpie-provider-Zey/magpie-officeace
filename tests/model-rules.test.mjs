@@ -1,0 +1,592 @@
+// 模型 limit/tag、账号权限过滤、倍率隔离与回显归一（OfficeAce + 共享规则）
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { combineTags, ensureNameIncludesId, idKey, mergeContextTag, modelLimits, stripContextTag } from "../src/model-limits.mjs"
+import { liveModels, modelEntry, staticModels } from "../src/models.mjs"
+import { clearTokenRatesCache, fetchCatalog, fetchTokenRates } from "../src/api.mjs"
+import { chatFetch, modelOfBody } from "../src/chat.mjs"
+import { OfficeAceAuthPlugin } from "../index.mjs"
+
+const BASE = "https://officeace-test.example.test"
+
+const authOf = (cred) => ({
+  type: "oauth",
+  access: JSON.stringify(cred),
+  refresh: cred.refreshToken ?? "RT",
+  expires: 2_000_000_000_000,
+  ...(cred.accountId ? { accountId: cred.accountId } : {}),
+})
+
+const credOf = (overrides = {}) => ({
+  modelAppKey: "app-key",
+  modelAppSecret: "app-secret",
+  maasBaseUrl: BASE,
+  access: "AK",
+  secret: "SK",
+  securityToken: "ST",
+  accountId: "account-a",
+  ...overrides,
+})
+
+async function withFetch(handler, fn) {
+  const real = globalThis.fetch
+  globalThis.fetch = async (url, init) => handler(String(url), init)
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = real
+  }
+}
+
+// ---- 共享 limit / tag / 名称规则 -------------------------------------------
+
+test("modelLimits：>=1M 归一为 1,000,000 且无上下文 tag；<1M 保留真实值并生成 K tag", () => {
+  assert.deepEqual(modelLimits({ context: 1_048_576, output: 32_000 }), {
+    limit: { context: 1_000_000, output: 32_000 },
+  })
+  assert.deepEqual(modelLimits({ context: 1_000_000 }), { limit: { context: 1_000_000 } })
+  assert.deepEqual(modelLimits({ context: 202_752 }), {
+    limit: { context: 202_752 },
+    tag: "203K",
+  })
+  assert.deepEqual(modelLimits({ context: 259_000 }), {
+    limit: { context: 259_000 },
+    tag: "259K",
+  })
+  assert.deepEqual(modelLimits({ context: 116_000 }), {
+    limit: { context: 116_000 },
+    tag: "116K",
+  })
+  assert.deepEqual(modelLimits({ context: 40_000 }), {
+    limit: { context: 40_000 },
+    tag: "40K",
+  })
+  assert.deepEqual(modelLimits({}), {})
+})
+
+test("modelLimits：合并已有 tag，总长 <=16；>=1M 移除旧上下文 tag 但保留其它信息", () => {
+  assert.equal(mergeContextTag(202_752, "免费"), "203K · 免费")
+  assert.equal(mergeContextTag(202_752, "203K · 旧tag"), "203K · 旧tag")
+  assert.equal(mergeContextTag(1_048_576, "203K · 旧tag"), "旧tag")
+  assert.equal(mergeContextTag(1_048_576, "1M"), undefined)
+  const long = mergeContextTag(202_752, "一个非常非常非常长的旧标签内容")
+  assert.ok([...long].length <= 16, `tag 超过 16 字：${long}`)
+  assert.ok(long.startsWith("203K"), long)
+  assert.ok(long.endsWith("…"), "放不下时截断并保留可辨认的尾部")
+  assert.equal(mergeContextTag(undefined, "旧tag"), "旧tag")
+  assert.equal(mergeContextTag(undefined, "203K"), undefined)
+  // 旧上下文标记可在 tag 任意位置，重复项也要剥离
+  assert.equal(stripContextTag("旧tag · 203K"), "旧tag")
+  assert.equal(stripContextTag("203K · 旧tag"), "旧tag")
+  assert.equal(stripContextTag("203K · 旧tag · 203K"), "旧tag")
+  assert.equal(stripContextTag("旧tag · 旧tag · 203K"), "旧tag")
+  assert.equal(stripContextTag("旧tag · 免费 · 旧tag"), "旧tag · 免费")
+  assert.equal(mergeContextTag(1_048_576, "旧tag · 203K"), "旧tag", ">=1M 也要剥离末尾的旧上下文标记")
+  assert.equal(mergeContextTag(1_048_576, "旧tag · 203K · 旧tag"), "旧tag", ">=1M 同时去重")
+  assert.equal(mergeContextTag(202_752, "旧tag · 203K"), "203K · 旧tag", "<1M 重算并去重，不重复拼接")
+})
+
+test("ensureNameIncludesId：显示名必须包含公开 id 字母数字", () => {
+  assert.equal(ensureNameIncludesId("DeepSeek V4 Flash", "deepseek-v4-flash-0731"), "DeepSeek V4 Flash-0731")
+  assert.equal(ensureNameIncludesId("DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-0930"), "DeepSeek-V4.1-Flash-0930")
+  assert.ok(idKey(ensureNameIncludesId("Pangu 2.0 Pro", "pangu-2.0-pro")).includes(idKey("pangu-2.0-pro")))
+  assert.equal(ensureNameIncludesId("GLM-5.2", "GLM-5.2"), "GLM-5.2")
+})
+
+test("combineTags：合并多份已有 tag，去掉上下文 K/M 标记并去重", () => {
+  assert.equal(combineTags("203K", "旧tag"), "旧tag")
+  assert.equal(combineTags("203K · 旧tag", "203K"), "旧tag")
+  assert.equal(combineTags("1M · 免费", "免费 · 2M"), "免费")
+  assert.equal(combineTags(undefined, "原tag"), "原tag")
+  assert.equal(combineTags("203K", undefined), "")
+})
+
+// ---- OfficeAce 模型表 ------------------------------------------------------
+
+test("OfficeAce 静态表：只列 7 个已知可计费模型，不写猜测的 limit/输出", () => {
+  const models = staticModels(BASE)
+  assert.equal(Object.keys(models).length, 7)
+  for (const [id, entry] of Object.entries(models)) {
+    assert.equal(entry.id, id)
+    assert.ok(idKey(entry.name).includes(idKey(id)), `${id} 的显示名缺公开 id：${entry.name}`)
+    assert.equal(entry.limit, undefined, `${id} 不应凭猜测写 limit`)
+    assert.equal(entry.tag, undefined)
+  }
+})
+
+test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真实 context 归一/加 tag", () => {
+  const rates = new Map([
+    ["glm-5.3", 0.18],
+    ["kimi-k3", 1],
+    ["pangu-2.0-pro", 0.7],
+    ["big-context", 0.3],
+    ["unavailable-model", 0.2],
+  ])
+  const models = liveModels(
+    [
+      { id: "glm-5.3", name: "GLM-5.3" },
+      { id: "kimi-k3", name: "Kimi-K3" },
+      { id: "pangu-2.0-pro", name: "盘古 2.0 Pro", context_length: 202_752 },
+      { id: "big-context", name: "Big Context", max_input_tokens: 1_048_576, max_tokens: 64_000 },
+      { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
+      { id: "unavailable-model", name: "Unavailable Model", available: false },
+    ],
+    BASE,
+    rates,
+  )
+  assert.deepEqual(Object.keys(models).sort(), ["big-context", "glm-5.3", "kimi-k3", "pangu-2.0-pro"])
+  assert.equal(models["glm-5.3"].rate, 0.18)
+  assert.equal(models["glm-5.3"].name, "GLM-5.3")
+  assert.equal(models["glm-5.3"].limit, undefined)
+  assert.equal(models["kimi-k3"].rate, 1)
+  assert.equal(models["pangu-2.0-pro"].name, "Pangu 2.0 Pro")
+  assert.equal(models["pangu-2.0-pro"].limit.context, 202_752)
+  assert.equal(models["pangu-2.0-pro"].tag, "203K")
+  assert.equal(models["big-context"].limit.context, 1_000_000)
+  assert.equal(models["big-context"].limit.output, 64_000)
+  assert.equal(models["big-context"].tag, undefined)
+})
+
+test("modelEntry：没有真实上下文时不写 limit.context，也不写默认 1M/128K", () => {
+  const entry = modelEntry({ id: "demo", name: "Demo" })
+  assert.equal(entry.limit, undefined)
+  assert.equal(entry.tag, undefined)
+  assert.equal(entry.rate, undefined)
+  const measured = modelEntry({ id: "demo", name: "Demo", context: 40_000, output: 8_000, tag: "原tag", rate: 0.5 })
+  assert.deepEqual(measured.limit, { context: 40_000, output: 8_000 })
+  assert.equal(measured.tag, "40K · 原tag")
+  assert.equal(measured.rate, 0.5)
+})
+
+test("OfficeAce liveModels/fetchCatalog：布尔字符串与字段名大小写稳健过滤显式禁用/不可用模型", async () => {
+  const rows = [
+    { id: "ok", name: "OK", Display_Enabled: "true", available: "TRUE", hidden: "false" },
+    { id: "off-1", name: "Off 1", display_enabled: "false" },
+    { id: "off-2", name: "Off 2", Display_Enabled: false },
+    { id: "off-3", name: "Off 3", available: "false" },
+    { id: "off-4", name: "Off 4", Available: "FALSE" },
+    { id: "off-5", name: "Off 5", enabled: "0" },
+    { id: "off-6", name: "Off 6", Enabled: false },
+    { id: "off-7", name: "Off 7", hidden: "true" },
+    { id: "off-8", name: "Off 8", Status: " DISABLED " },
+    { id: "off-9", name: "Off 9", disabled: "TRUE" },
+  ]
+  const live = liveModels(rows, BASE, null)
+  assert.deepEqual(Object.keys(live), ["ok"])
+  assert.equal(live.ok.name, "OK")
+  const liveWithRates = liveModels(rows, BASE, new Map([["ok", 0.5], ["off-3", 0.5]]))
+  assert.deepEqual(Object.keys(liveWithRates), ["ok"])
+
+  clearTokenRatesCache()
+  const handler = async (url) => {
+    if (String(url).includes("/v2/models")) return new Response(JSON.stringify({ data: rows }), { status: 200 })
+    if (String(url).includes("/v1/model-token-rates")) return new Response(JSON.stringify({ models: [] }), { status: 200 })
+    return new Response("{}", { status: 200 })
+  }
+  await withFetch(handler, async () => {
+    const catalog = await fetchCatalog(credOf({ accountId: "filter-flags", access: "AK-FLAGS" }))
+    assert.deepEqual(catalog.map((m) => m.id), ["ok"])
+  })
+})
+
+// ---- OfficeAce 账号过滤、回退与跨账号缓存 ---------------------------------
+
+test("fetchTokenRates：缓存按账号隔离，A 的清单与旧表不会给 B/C", async () => {
+  clearTokenRatesCache()
+  let calls = 0
+  const callsByAccount = new Map()
+  const credA = credOf({ accountId: "account-a", access: "AK-A", modelAppKey: "key-a" })
+  const credB = credOf({ accountId: "account-b", access: "AK-B", modelAppKey: "key-b" })
+  const credC = credOf({ accountId: "account-c", access: "AK-C", modelAppKey: "key-c" })
+  const handler = async (url, init) => {
+    calls += 1
+    const auth = new Headers(init?.headers).get("authorization") ?? ""
+    const who = auth.includes("Credential=AK-A/") ? "A" : auth.includes("Credential=AK-B/") ? "B" : "C"
+    callsByAccount.set(who, (callsByAccount.get(who) ?? 0) + 1)
+    if (who === "A") {
+      return new Response(JSON.stringify({ models: [{ model_name: "glm-a\n", cost_coefficient: 0.5 }] }), { status: 200 })
+    }
+    if (who === "B") {
+      return new Response(JSON.stringify({ models: [{ model_name: "glm-b", cost_coefficient: 1.5 }] }), { status: 200 })
+    }
+    return new Response("nope", { status: 500 })
+  }
+  await withFetch(handler, async () => {
+    const a = await fetchTokenRates(credA)
+    assert.deepEqual([...a.keys()], ["glm-a"])
+    const b = await fetchTokenRates(credB)
+    assert.deepEqual([...b.keys()], ["glm-b"], "B 不能用 A 的倍率清单")
+    const aAgain = await fetchTokenRates(credA)
+    assert.deepEqual([...aAgain.keys()], ["glm-a"])
+    assert.equal(callsByAccount.get("A"), 1, "A 命中自己的缓存")
+    assert.equal(callsByAccount.get("B"), 1)
+    // C 上游失败：绝不能借用 A 或 B 的旧表
+    const c = await fetchTokenRates(credC)
+    assert.equal(c.size, 0)
+    assert.equal(calls, 3)
+  })
+})
+
+test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rate；无倍率回退原目录剔除已知不可用", async () => {
+  clearTokenRatesCache()
+  const cred = credOf({ accountId: "filter-account", access: "AK-F" })
+  const catalog = {
+    data: [
+      { id: "glm-5.3", name: "GLM-5.3" },
+      { id: "kimi-k3", name: "Kimi-K3" },
+      { id: "deepseek-v4.1-flash-0930", name: "DeepSeek-V4.1-Flash" },
+      { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
+      { id: "deepseek-v4-pro", name: "DeepSeek-V4-Pro" },
+    ],
+  }
+  const rates = {
+    models: [
+      { model_name: "glm-5.3\n", cost_coefficient: 0.18 },
+      { model_name: "kimi-k3", cost_coefficient: 1 },
+      { model_name: "deepseek-v4.1-flash-1017", cost_coefficient: 0.1 },
+      { model_name: "glm-5.3-extra", cost_coefficient: 0.9 },
+    ],
+  }
+  const plugin = await OfficeAceAuthPlugin({}, { fetch: async () => new Response("{}", { status: 200 }) })
+  const handler = async (url) => {
+    if (url.includes("/v2/models")) return new Response(JSON.stringify(catalog), { status: 200 })
+    if (url.includes("/v1/model-token-rates")) return new Response(JSON.stringify(rates), { status: 200 })
+    return new Response("{}", { status: 200 })
+  }
+  await withFetch(handler, async () => {
+    const models = await plugin.provider.models({}, { auth: authOf(cred) })
+    assert.deepEqual(Object.keys(models).sort(), ["glm-5.3", "kimi-k3"])
+    assert.equal(models["glm-5.3"].rate, 0.18)
+    assert.equal(models["glm-5.3"].name, "GLM-5.3")
+    assert.equal(models["kimi-k3"].rate, 1)
+    assert.equal(models["deepseek-v4.1-flash-1017"], undefined)
+  })
+
+  // 倍率接口失败：回退当前账号原目录（仍剔除已知必 404），不退回静态表
+  clearTokenRatesCache()
+  const handlerNoRates = async (url) => {
+    if (url.includes("/v2/models")) return new Response(JSON.stringify(catalog), { status: 200 })
+    if (url.includes("/v1/model-token-rates")) return new Response("nope", { status: 500 })
+    return new Response("{}", { status: 200 })
+  }
+  await withFetch(handlerNoRates, async () => {
+    const models = await plugin.provider.models({}, { auth: authOf(cred) })
+    assert.ok(models["glm-5.3"])
+    assert.ok(models["kimi-k3"])
+    assert.ok(models["deepseek-v4.1-flash-0930"], "要回退账号原目录，不是静态表")
+    assert.equal(models["deepseek-v4.1-flash-1017"], undefined)
+    assert.equal(models["deepseek-v4-pro"], undefined)
+    assert.equal(models["glm-5.1"], undefined, "不能回退静态 7 个")
+  })
+
+  // 零交集：同样回退原目录，保证非空
+  clearTokenRatesCache()
+  const handlerZero = async (url) => {
+    if (url.includes("/v2/models")) return new Response(JSON.stringify(catalog), { status: 200 })
+    if (url.includes("/v1/model-token-rates")) {
+      return new Response(JSON.stringify({ models: [{ model_name: "glm-5", cost_coefficient: 0.5 }] }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  await withFetch(handlerZero, async () => {
+    const models = await plugin.provider.models({}, { auth: authOf(cred) })
+    assert.deepEqual(Object.keys(models).sort(), [
+      "deepseek-v4.1-flash-0930",
+      "glm-5.3",
+      "kimi-k3",
+    ])
+  })
+
+  // 目录全部被布尔过滤为空：回退静态表也要剔除显式禁用集合，不重新列出 glm-5.3 / kimi-k3
+  clearTokenRatesCache()
+  let chatHits = 0
+  const disabledCatalog = {
+    data: [
+      { id: "glm-5.3", name: "GLM-5.3", display_enabled: "false" },
+      { id: "kimi-k3", name: "Kimi-K3", Available: "FALSE" },
+    ],
+  }
+  const handlerDisabled = async (url) => {
+    if (url.includes("/v2/models")) return new Response(JSON.stringify(disabledCatalog), { status: 200 })
+    if (url.includes("/v1/model-token-rates")) {
+      return new Response(JSON.stringify({ models: [{ model_name: "glm-5.3", cost_coefficient: 0.18 }] }), { status: 200 })
+    }
+    if (url.includes("/v2/chat/completions")) {
+      chatHits += 1
+      return new Response(JSON.stringify({ choices: [] }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  await withFetch(handlerDisabled, async () => {
+    const models = await plugin.provider.models({}, { auth: authOf(cred) })
+    assert.equal(models["glm-5.3"], undefined, "显式禁用模型不能因回退静态 7 模型重新列出")
+    assert.equal(models["kimi-k3"], undefined, "布尔字符串与大小写稳健过滤")
+    assert.ok(models["glm-5.1"], "未禁用的静态兜底模型可以保留")
+    const loaded = await plugin.auth.loader(async () => authOf(cred))
+    const blocked = await loaded.fetch(`${BASE}/v2/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }),
+    })
+    assert.equal(blocked.status, 400, "loader 本地拦截显式禁用模型")
+    assert.equal((await blocked.json()).error.code, "model_not_found")
+    assert.equal(chatHits, 0, "禁用模型未发往上游")
+  })
+})
+
+// ---- OfficeAce 回显 --------------------------------------------------------
+
+test("OfficeAce chatFetch：非流式 JSON 的 model 改写为请求公开 id，raw id 不泄漏", async () => {
+  let upstreamBody = null
+  const handler = async (url, init) => {
+    upstreamBody = JSON.parse(String(init.body))
+    return new Response(
+      JSON.stringify({ id: "chatcmpl-1", model: "glm-5.3", choices: [{ index: 0, message: { role: "assistant", content: "你好" }, finish_reason: "stop" }] }),
+      { status: 200, headers: { "content-type": "application/json; charset=utf-8", "content-length": "200", "x-trace": "keep" } },
+    )
+  }
+  const cred = credOf({ accountId: "echo-json", maasBaseUrl: BASE })
+  const run = (model) =>
+    withFetch(handler, () =>
+      chatFetch({
+        input: `${BASE}/v2/chat/completions`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, messages: [] }) },
+        credential: cred,
+      }),
+    )
+  const res = await run("officeace/glm-5.3")
+  assert.equal(res.status, 200)
+  assert.equal(upstreamBody.model, "glm-5.3", "发往上游的仍是厂商 id")
+  const body = await res.json()
+  assert.equal(body.model, "officeace/glm-5.3")
+  assert.equal(body.choices[0].message.content, "你好")
+  assert.equal(res.headers.get("x-trace"), "keep")
+  assert.equal(res.headers.get("content-length"), null, "改写后不能留旧 Content-Length")
+
+  const bare = await run("glm-5.3")
+  assert.equal((await bare.json()).model, "glm-5.3")
+
+  // 上游省略 model：非流式补成请求公开 id
+  const handlerMissing = async () =>
+    new Response(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "x" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  await withFetch(handlerMissing, async () => {
+    const res2 = await chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }) },
+      credential: cred,
+    })
+    assert.equal((await res2.json()).model, "officeace/glm-5.3")
+  })
+
+  // 读取 JSON 响应体被中止/超时：AbortError/TimeoutError 透传，不能返回已被消费的 200 Response
+  const erroredJson = (error) => async () =>
+    new Response(new ReadableStream({ start(controller) { controller.error(error) } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })
+  for (const error of [
+    new DOMException("The operation was aborted.", "AbortError"),
+    new DOMException("The operation timed out.", "TimeoutError"),
+  ]) {
+    await withFetch(erroredJson(error), async () => {
+      await assert.rejects(
+        chatFetch({
+          input: `${BASE}/v2/chat/completions`,
+          init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }) },
+          credential: cred,
+        }),
+        (e) => e?.name === error.name,
+        `JSON 回显读取 ${error.name} 应透传，而不是返回已被消费的 Response`,
+      )
+    })
+  }
+  await withFetch(erroredJson(new Error("boom read failed")), async () => {
+    const res3 = await chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }) },
+      credential: cred,
+    })
+    assert.equal(res3.status, 502, "其它读取错误转明确 502 错误响应")
+    assert.equal((await res3.json()).error.type, "upstream_error")
+  })
+})
+
+test("OfficeAce chatFetch：SSE 逐事件把 model 改写为请求公开 id，保留内容与 [DONE]", async () => {
+  const upstream =
+    ': keepalive\n\n' +
+    'data: {"id":"c1","model":"glm-5.3","choices":[{"index":0,"delta":{"content":"你"}}]}\n\n' +
+    'data: {"id":"c1","model":"GLM-5.3","choices":[{"index":0,"delta":{"content":"好"}}]}\n\n' +
+    'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n\n' +
+    'data: [DONE]\n\n'
+  const bytes = new TextEncoder().encode(upstream)
+  const handler = async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        // 故意切在 JSON 与事件中间，验证跨 chunk 处理
+        const cuts = [11, 37, 91, 150, bytes.length]
+        let from = 0
+        for (const cut of cuts) {
+          controller.enqueue(bytes.slice(from, Math.min(cut, bytes.length)))
+          from = Math.min(cut, bytes.length)
+        }
+        controller.close()
+      },
+    })
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "content-length": String(bytes.length) } })
+  }
+  const cred = credOf({ accountId: "echo-sse", maasBaseUrl: BASE })
+  const res = await withFetch(handler, () =>
+    chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [], stream: true }) },
+      credential: cred,
+    }),
+  )
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-length"), null)
+  const text = await res.text()
+  assert.ok(text.includes(": keepalive"))
+  assert.ok(text.endsWith("data: [DONE]\n\n"))
+  const events = text
+    .split("\n\n")
+    .map((block) => block.split("\n").find((line) => line.startsWith("data:")))
+    .filter((line) => line && !line.includes("[DONE]"))
+    .map((line) => JSON.parse(line.slice(5).trim()))
+  assert.equal(events.length, 3)
+  assert.equal(events[0].model, "officeace/glm-5.3")
+  assert.equal(events[1].model, "officeace/glm-5.3")
+  assert.equal(events[0].choices[0].delta.content, "你")
+  assert.equal(events[1].choices[0].delta.content, "好")
+  assert.equal(events[2].model, "officeace/glm-5.3", "choices 事件缺失 model 时也补请求公开 id")
+  assert.deepEqual(events[2].usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 })
+})
+
+test("OfficeAce 请求体公开 id：stripPrefix 前捕获，模型回显使用原请求值", () => {
+  assert.equal(modelOfBody(JSON.stringify({ model: "officeace/glm-5.3", messages: [] })), "officeace/glm-5.3")
+  assert.equal(modelOfBody("not json"), null)
+})
+
+test("OfficeAce chatFetch：async pull 分块多行 data 与无空行 EoF 都能收尾关闭", { timeout: 5000 }, async () => {
+  const enc = new TextEncoder()
+  const firstLine = 'data: {"id":"c1","model":"glm-5.3",\n'
+  const secondLine = 'data: "choices":[{"index":0,"delta":{"content":"多"}}]}\n'
+  const tails = [
+    [
+      "单换行无空行",
+      'data: {"id":"c1","model":"glm-5.3","choices":[{"index":0,"delta":{"content":"末"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n',
+    ],
+    [
+      "末尾完全无换行",
+      'data: {"id":"c1","model":"glm-5.3","choices":[{"index":0,"delta":{"content":"末"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}',
+    ],
+    [
+      "CRLF 单换行",
+      'data: {"id":"c1","model":"glm-5.3","choices":[{"index":0,"delta":{"content":"末"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\r\n',
+    ],
+  ]
+  for (const [label, tail] of tails) {
+    const chunks = [firstLine, `${secondLine}\n${tail}`]
+    let index = 0
+    const body = new ReadableStream({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        if (index >= chunks.length) {
+          controller.close()
+          return
+        }
+        controller.enqueue(enc.encode(chunks[index++]))
+      },
+    })
+    const handler = async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+    const res = await withFetch(handler, () =>
+      chatFetch({
+        input: `${BASE}/v2/chat/completions`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [], stream: true }) },
+        credential: credOf({ accountId: "echo-sse-async", maasBaseUrl: BASE }),
+      }),
+    )
+    const text = await res.text()
+    assert.ok(!text.includes('"glm-5.3"'), `${label}：raw id 不泄漏`)
+    const dataLines = text
+      .split("\n")
+      .map((line) => line.trimEnd())
+      .filter((line) => line.startsWith("data:"))
+    assert.equal(dataLines.length, 2, `${label}：多行 data 折叠为单行`)
+    const events = dataLines.map((line) => JSON.parse(line.slice(5).trim()))
+    assert.deepEqual(events.map((event) => event.model), ["officeace/glm-5.3", "officeace/glm-5.3"], label)
+    assert.equal(events[0].choices[0].delta.content, "多", label)
+    assert.equal(events[1].choices[0].delta.content, "末", label)
+    assert.deepEqual(events[1].usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 }, label)
+  }
+})
+
+test("OfficeAce chatFetch：缺 content-type 时嗅探 SSE/JSON 归一 model；纯文本原样透传且不追加 [DONE]", async () => {
+  const enc = new TextEncoder()
+  const cred = credOf({ accountId: "echo-no-ct", maasBaseUrl: BASE })
+  const run = (handler, model = "officeace/glm-5.3") =>
+    withFetch(handler, () =>
+      chatFetch({
+        input: `${BASE}/v2/chat/completions`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, messages: [], stream: true }) },
+        credential: cred,
+      }),
+    )
+
+  const sseText =
+    'data: {"id":"c1","model":"glm-5.3","choices":[{"index":0,"delta":{"content":"嗅"}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}\n\n' +
+    "data: [DONE]\n\n"
+  const sseChunks = [sseText.slice(0, 23), sseText.slice(23, 70), sseText.slice(70)]
+  let index = 0
+  const sseBody = new ReadableStream({
+    async pull(controller) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      if (index >= sseChunks.length) {
+        controller.close()
+        return
+      }
+      controller.enqueue(enc.encode(sseChunks[index++]))
+    },
+  })
+  const sseRes = await run(async () => new Response(sseBody, { status: 200, headers: {} }))
+  const sseOut = await sseRes.text()
+  assert.ok(!sseOut.includes('"glm-5.3"'), "缺 content-type 的 SSE 也不能泄漏 raw id")
+  const frames = sseOut.split("\n\n").filter((block) => block.startsWith("data: {"))
+  assert.equal(frames.length, 1)
+  const ev = JSON.parse(frames[0].slice(6))
+  assert.equal(ev.model, "officeace/glm-5.3")
+  assert.deepEqual(ev.usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 })
+  assert.ok(sseOut.endsWith("data: [DONE]\n\n"))
+  assert.equal((sseOut.match(/data: \[DONE\]/g) ?? []).length, 1)
+
+  const jsonText = JSON.stringify({
+    id: "c2",
+    model: "glm-5.3",
+    choices: [{ index: 0, message: { role: "assistant", content: "好" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
+  })
+  const jsonRes = await run(async () => new Response(jsonText, { status: 200, headers: {} }))
+  const json = await jsonRes.json()
+  assert.equal(json.model, "officeace/glm-5.3")
+  assert.deepEqual(json.usage, { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 })
+
+  const plainCases = [
+    "data: plain text glm-5.3",
+    "data: plain text glm-5.3\n",
+    ": plain comment glm-5.3",
+    ": line1\nline2 plain glm-5.3",
+    "plain text glm-5.3",
+    "line1\nline2\n",
+  ]
+  for (const headers of [{}, { "content-type": "text/plain" }]) {
+    for (const plain of plainCases) {
+      const res = await run(async () => new Response(plain, { status: 200, headers }))
+      const out = await res.text()
+      assert.equal(out, plain, `纯文本被改动：${JSON.stringify(plain)}`)
+      assert.ok(!out.includes("[DONE]"), `纯文本不能追加 [DONE]：${JSON.stringify(plain)}`)
+    }
+  }
+})
