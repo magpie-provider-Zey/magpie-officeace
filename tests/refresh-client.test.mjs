@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { refreshOnce } from "../src/login.mjs"
+import { refreshOnce, isDeadRefreshToken } from "../src/login.mjs"
 import { generateDpopKeyPair } from "../src/crypto.mjs"
 import { TOKEN_URL, CLIENT_ID } from "../src/constants.mjs"
 
@@ -65,3 +65,48 @@ for (const [name, extra, message] of [
     assert.equal(globalThis.fetch.mock.callCount(), 0)
   })
 }
+
+test("isDeadRefreshToken 只把明确的 refresh_token 失效当成永久错误", () => {
+  assert.equal(isDeadRefreshToken("STS5.1806 invalid refresh token: 'refresh code has expired'"), true)
+  assert.equal(isDeadRefreshToken('{"error_code":"STS5.1806","error_msg":"invalid refresh token: \'the refresh token has been used\'"}'), true)
+  assert.equal(isDeadRefreshToken("invalid_grant"), true)
+  assert.equal(isDeadRefreshToken("STS5.1804 invalid DPoP proof: 'DPoP proof has expired'"), false)
+  assert.equal(isDeadRefreshToken("upstream down"), false)
+})
+
+test("续期：服务端 STS5.1806 才标记登录失效", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(JSON.stringify({ error_code: "STS5.1806", error_msg: "invalid refresh token: 'refresh code has expired'" }), { status: 400 }),
+  )
+  await assert.rejects(refreshOnce({ ...base }), (e) => e?.signIn === "expired")
+})
+
+test("续期：网络错误、5xx、DPoP proof 过期保留登录态，不标记重新登录", async () => {
+  const cases = [
+    ["network", async () => { throw new TypeError("fetch failed") }],
+    ["503", async () => new Response("upstream down", { status: 503 })],
+    [
+      "dpop",
+      async () =>
+        new Response(
+          JSON.stringify({ error_code: "STS5.1804", error_msg: "invalid DPoP proof: 'DPoP proof has expired'" }),
+          { status: 400 },
+        ),
+    ],
+  ]
+  const realWarn = console.warn
+  console.warn = () => {}
+  try {
+    for (const [label, fetcher] of cases) {
+      const realFetch = globalThis.fetch
+      globalThis.fetch = fetcher
+      try {
+        await assert.rejects(refreshOnce({ ...base }), (e) => e?.signIn !== "expired", label)
+      } finally {
+        globalThis.fetch = realFetch
+      }
+    }
+  } finally {
+    console.warn = realWarn
+  }
+})

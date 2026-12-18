@@ -186,6 +186,8 @@ test("文档：README 记录 codearts 模型表/文件对照/选项/已知限制
     "invite",
     "autoUpdate",
     "autoTrialClaim",
+    "autoRenew",
+    "auto_renew",
     "验证码",
     "不代",
     "凭据",

@@ -31,7 +31,7 @@ import {
   isBasicCredentialRejection,
 } from "./credential.mjs"
 import { basicAuthorization } from "./crypto.mjs"
-import { apiModelIdOf, publicModelIdOf } from "./models.mjs"
+import { apiModelIdOf, officeAceModelCapabilitiesOf, publicModelIdOf } from "./models.mjs"
 import { redactSummary, redactText } from "./redact.mjs"
 import { createHash } from "node:crypto"
 
@@ -98,19 +98,66 @@ function officeAceHintOf(status, text = "") {
 /**
  * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id，并把公开 id / 旧别名
  * 映射回上游 raw id（见 src/constants.mjs 的 PUBLIC_MODEL_IDS / API_MODEL_IDS）。
+ *
+ * 思考强度：有档位的模型把 `reasoningEffort` / `reasoning.effort` / 宿主
+ * `X-Magpie-Effort` 统一成上游字段 `reasoning_effort`；官方未声明档位的已知模型
+ * 清掉这些字段，避免把宿主默认档位发给不支持的上游。
  */
-export function stripPrefix(body) {
+export function stripPrefix(body, { effort } = {}) {
   if (typeof body !== "string" || body.length === 0) return body
   try {
     const parsed = JSON.parse(body)
-    if (typeof parsed?.model === "string" && parsed.model.length > 0) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return body
+    let changed = false
+    if (typeof parsed.model === "string" && parsed.model.length > 0) {
       const raw = parsed.model.startsWith(PREFIX) ? parsed.model.slice(PREFIX.length) : parsed.model
       const upstream = apiModelIdOf(raw)
       if (upstream && upstream !== parsed.model) {
         parsed.model = upstream
-        return JSON.stringify(parsed)
+        changed = true
+      }
+      const caps = officeAceModelCapabilitiesOf(raw)
+      let requested = ""
+      if (typeof parsed.reasoning_effort === "string" && parsed.reasoning_effort.trim()) {
+        requested = parsed.reasoning_effort.trim()
+      } else if (typeof parsed.reasoningEffort === "string" && parsed.reasoningEffort.trim()) {
+        requested = parsed.reasoningEffort.trim()
+      } else if (parsed.reasoning && typeof parsed.reasoning === "object" && typeof parsed.reasoning.effort === "string" && parsed.reasoning.effort.trim()) {
+        requested = parsed.reasoning.effort.trim()
+        delete parsed.reasoning
+        changed = true
+      } else if (typeof effort === "string" && effort.trim()) {
+        requested = effort.trim()
+      }
+      if ("reasoningEffort" in parsed) {
+        delete parsed.reasoningEffort
+        changed = true
+      }
+      if (caps.known) {
+        if (caps.efforts.length > 0) {
+          if (requested) {
+            const value = requested.toLowerCase()
+            if (parsed.reasoning_effort !== value) {
+              parsed.reasoning_effort = value
+              changed = true
+            }
+          }
+        } else {
+          if ("reasoning_effort" in parsed) {
+            delete parsed.reasoning_effort
+            changed = true
+          }
+          if (parsed.reasoning && typeof parsed.reasoning === "object" && "effort" in parsed.reasoning) {
+            const rest = { ...parsed.reasoning }
+            delete rest.effort
+            if (Object.keys(rest).length === 0) delete parsed.reasoning
+            else parsed.reasoning = rest
+            changed = true
+          }
+        }
       }
     }
+    return changed ? JSON.stringify(parsed) : body
   } catch {
     // 不是 JSON 就原样透传
   }
@@ -557,7 +604,9 @@ export async function chatFetch({ input, init, credential, renew }) {
   let body = init?.body
   if (body === undefined && req) body = await req.text()
   const requestedModel = modelOfBody(body)
-  body = stripPrefix(body)
+  const requestHeaders = new Headers(init?.headers ?? req?.headers ?? undefined)
+  const headerEffort = requestHeaders.get("x-magpie-effort") ?? requestHeaders.get("x-magpie-reasoning-effort") ?? ""
+  body = stripPrefix(body, { effort: headerEffort })
 
   const target = `${maasBase(credential)}${CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
@@ -619,8 +668,13 @@ export async function chatFetch({ input, init, credential, renew }) {
   let finalHeaders = response.headers
   let renewal = "not-attempted" // 四态，不是布尔
 
+  // `APIG.1009` 是模型网关的 Basic AppKey/AppSecret 被拒，与 OAuth/STS 登录态无关：
+  // 拿它去续期只会白消费一次性的 refresh_token（续期后 Basic 指纹不变，重试仍然 401）。
+  const badAppKeyAtFirst = errorKindOf(finalText) === "bad-app-key"
   const shouldRenew =
-    renew && (finalStatus === 401 || isBasicCredentialRejection(finalStatus, finalText))
+    renew &&
+    !badAppKeyAtFirst &&
+    (finalStatus === 401 || isBasicCredentialRejection(finalStatus, finalText))
 
   if (shouldRenew) {
     const before = basicAuthFingerprint(credential)
@@ -654,6 +708,11 @@ export async function chatFetch({ input, init, credential, renew }) {
   const headers = {
     ...(info ? { "x-magpie-error-category": info.category, "x-magpie-error-hint": encodeURIComponent(info.hint) } : {}),
   }
+  const finalKind = errorKindOf(finalText)
+  if (finalKind === "bad-app-key") {
+    // 宿主对裸 401 会把账号标成需要重新登录；这里明确告诉它登录仍然有效。
+    headers["x-magpie-sign-in"] = "kept"
+  }
   if (finalStatus === 429) {
     const retryMs = retryAfterMsOf(finalHeaders?.get?.("retry-after")) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS
     const waitMs = Math.min(Math.max(retryMs, 1_000), COOLDOWN_MAX_MS)
@@ -667,7 +726,7 @@ export async function chatFetch({ input, init, credential, renew }) {
         type: "provider_error",
         message:
           `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：` +
-          `${redactSummary(finalText, 200)}（${diagnose(finalStatus, renewal, errorKindOf(finalText))}）` +
+          `${redactSummary(finalText, 200)}（${diagnose(finalStatus, renewal, finalKind)}）` +
           `${info?.hint ? `（${redactText(info.hint)}）` : ""}`,
         provider_status: finalStatus,
         credential_rejected: isBasicCredentialRejection(finalStatus, finalText),

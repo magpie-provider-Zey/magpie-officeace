@@ -51,7 +51,7 @@ import path from "node:path"
 // 出站 UA 的唯一来源（officeace 与 codearts 共用一条），见 ../constants.mjs 的注释。
 import { UA } from "../constants.mjs"
 import { redactSummary, redactText } from "../redact.mjs"
-import { combineTags, ensureNameIncludesId, fieldValueOf, isCustomOrTenantModel, isExplicitlyDisabledModel, modelLimits } from "../model-limits.mjs"
+import { combineTags, ensureNameIncludesId, fieldValueOf, isCustomOrTenantModel, isExplicitlyDisabledModel, modelLimits, reasoningLevelsOf, variantsOfEfforts } from "../model-limits.mjs"
 import { confirmInviteByCode, ensureInviteCode, noteAccount, resolveInviteCode, syncAccounts } from "./invite.mjs"
 
 const PROVIDER = "codearts"
@@ -110,6 +110,8 @@ const BENEFIT_OK = "0000"
 // ratio_display`, shown as "1.50x") and its parameters: the CodeAgent's detail.
 const AGENT_LIST_URL = `${SNAP_HOST}/v1/agent-center/agents/useragents?offset=0&limit=100`
 const AGENT_DETAIL_URL = (id) => `${SNAP_HOST}/v1/agent-center/agents/detail?agent_id=${encodeURIComponent(id)}`
+// PromptCenter endpoint the official CLI reads for each model's reasoning strengths.
+const THINKING_VARIANTS_URL = `${SNAP_HOST}/v1/model/thinking-variants`
 const CODE_AGENT_ID = "CodeAgent"
 // The agent the IDE reads its model list from (its CODE_AGENT_AGENT_ID): the
 // one whose `original_id` is "build", 「自主规划与执行」; older lists call it
@@ -1018,7 +1020,7 @@ function isRegularModel(model, state) {
  *   agent's own, to put back in the answer; null when none was cut).
  * A body that is not a chat (no `model` + `messages`) gives null.
  */
-function prepareChatBody(parsed, { thinking = true } = {}) {
+function prepareChatBody(parsed, { thinking = true, effort } = {}) {
   if (!parsed || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) return null
   const body = { ...parsed, model: upstreamModelId(parsed.model) }
   const names = shortenToolNames(body)
@@ -1026,6 +1028,20 @@ function prepareChatBody(parsed, { thinking = true } = {}) {
   // a caller that talks in several user messages in a row never gets an answer.
   const turns = mergeConsecutiveTurns(body)
   if (turns) body.messages = turns
+  // Requested reasoning effort: body field, nested reasoning.effort, or the
+  // host's X-Magpie-Effort header. Normalise the spelling for the gateway.
+  let requestedEffort = ""
+  if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) requestedEffort = body.reasoning_effort.trim()
+  else if (typeof body.reasoningEffort === "string" && body.reasoningEffort.trim()) requestedEffort = body.reasoningEffort.trim()
+  else if (body.reasoning && typeof body.reasoning === "object" && typeof body.reasoning.effort === "string" && body.reasoning.effort.trim()) requestedEffort = body.reasoning.effort.trim()
+  else if (typeof effort === "string" && effort.trim()) requestedEffort = effort.trim()
+  if ("reasoningEffort" in body) delete body.reasoningEffort
+  if (body.reasoning && typeof body.reasoning === "object" && "effort" in body.reasoning) {
+    const rest = { ...body.reasoning }
+    delete rest.effort
+    if (Object.keys(rest).length > 0) body.reasoning = rest
+    else delete body.reasoning
+  }
   // `injected`: ours to take back should a model refuse the parameter.
   //
   // GLM-5.x never gets thinking: measured 2026-11-17 through magpie
@@ -1042,6 +1058,11 @@ function prepareChatBody(parsed, { thinking = true } = {}) {
   const injected = thinking && body.thinking === undefined && !glm
   if (injected) body.thinking = ENABLE_THINKING
   if (glm && body.thinking === undefined) body.thinking = DISABLE_THINKING
+  if (glm) delete body.reasoning_effort
+  else if (requestedEffort) {
+    const level = requestedEffort.toLowerCase()
+    if (body.reasoning_effort !== level) body.reasoning_effort = level
+  }
   for (const k of ["max_tokens", "max_completion_tokens"]) {
     if (typeof body[k] === "number" && body[k] > MAX_OUTPUT_TOKENS) body[k] = MAX_OUTPUT_TOKENS
   }
@@ -2766,13 +2787,16 @@ async function signedFetch(cred, input, init, context) {
   // magpie's own header, never CodeArts'
   const fallback = baseHeaders.get(FALLBACK_HEADER) === "1"
   baseHeaders.delete(FALLBACK_HEADER)
+  const headerEffort = baseHeaders.get("x-magpie-effort") ?? baseHeaders.get("x-magpie-reasoning-effort") ?? ""
+  baseHeaders.delete("x-magpie-effort")
+  baseHeaders.delete("x-magpie-reasoning-effort")
   let body
   if (init?.body != null) body = await toBytes(init.body)
   else if (req) body = new Uint8Array(await req.clone().arrayBuffer())
   else body = new Uint8Array()
   // The body is part of the signature, so it is reshaped before signing.
   const parsed = body.length > 0 ? safeJson(new TextDecoder().decode(body)) : null
-  const chat = prepareChatBody(parsed, context)
+  const chat = prepareChatBody(parsed, { ...context, effort: headerEffort })
   if (chat) body = utf8(JSON.stringify(chat.body))
   // The names this request offered upstream: a DSML block written with one of
   // them (in any case, or as a common alias) is repaired so magpie rescues it.
@@ -2941,6 +2965,13 @@ async function signedFetch(cred, input, init, context) {
       if (res.status === 400 && chat.injected && /thinking/i.test(text)) {
         chat.injected = false
         delete chat.body.thinking
+        body = utf8(JSON.stringify(chat.body))
+        continue
+      }
+      // Some accounts/models reject reasoning_effort even though the catalog
+      // listed it: retry once without the field rather than fail the turn.
+      if (res.status === 400 && chat.body.reasoning_effort !== undefined && /reasoning[_\s-]?effort|unknown field: effort/i.test(text)) {
+        delete chat.body.reasoning_effort
         body = utf8(JSON.stringify(chat.body))
         continue
       }
@@ -3555,6 +3586,55 @@ function dedupeAliases(models, benefitIds = new Set()) {
 }
 
 /**
+ * Each model's reasoning strengths from the gateway's own endpoint
+ * (`POST /v1/model/thinking-variants`, the same one the official CLI reads).
+ * Returns a Map of lower-cased model id → levels; empty Map on any failure.
+ */
+async function fetchThinkingVariants(cred, fetcher, modelIds) {
+  const ids = [...new Set(
+    (Array.isArray(modelIds) ? modelIds : [])
+      .map((id) => String(id ?? "").trim())
+      .filter(Boolean),
+  )]
+  if (ids.length === 0) return new Map()
+  try {
+    const body = utf8(JSON.stringify({ model_names: ids }))
+    const headers = await signFor(cred, "POST", THINKING_VARIANTS_URL, body)
+    headers.set("Accept", "application/json")
+    headers.set("Agent-Type", "PromptCenter")
+    headers.set("X-Language", "zh-cn")
+    const res = await fetcher(THINKING_VARIANTS_URL, {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+    if (!res.ok) return new Map()
+    const raw = safeJson(await res.text())
+    if (!raw || typeof raw !== "object") return new Map()
+    const root = asRecord(raw)
+    const data = asRecord(root.data)
+    const nestedData = asRecord(data.data)
+    const container = asRecord(
+      root.variants ?? data.variants ?? nestedData.variants ?? asRecord(root.result).variants,
+    )
+    const out = new Map()
+    for (const [model, value] of Object.entries(container)) {
+      const entry = Array.isArray(value) ? value : asRecord(value)
+      const strengths = Array.isArray(value)
+        ? value
+        : entry.strengths ?? entry.levels ?? entry.options
+      const levels = reasoningLevelsOf(strengths)
+      if (levels.length > 0) out.set(String(model).trim().toLowerCase(), levels)
+    }
+    return out
+  } catch {
+    return new Map()
+  }
+}
+
+/**
  * Fetch the account's live model list and merge it:
  * - the free models gateway/config lists, but only once today's benefit is
  *   claimed for the account (else they are left out: they answer `benefit not
@@ -3666,6 +3746,24 @@ async function fetchRemoteModels(cred, fetcher, state) {
     (m) => !excluded.has(m.id) && !isExplicitlyDisabledId(explicitDisabled, m.id) && !isExplicitlyDisabledModel(m),
   )
   const deduped = dedupeAliases(filtered, benefitSet)
+  // Per-account reasoning strengths: the gateway's own list, never a local
+  // guess. Models with no strengths get no variants (the host must not show a
+  // fake ladder); the GLM-5.3 family stays thinking-disabled (see prepareChatBody).
+  const variantMap = await fetchThinkingVariants(cred, fetcher, deduped.map((m) => m.id))
+  for (const m of deduped) {
+    if (NO_THINKING_MODELS.test(String(m.id))) {
+      delete m.efforts
+      m.reasoning = false
+      continue
+    }
+    const levels = variantMap.get(String(m.id).trim().toLowerCase())
+      ?? variantMap.get(normalizeModelId(String(m.id)).toLowerCase())
+      ?? []
+    if (levels.length > 0) {
+      m.efforts = levels
+      m.reasoning = true
+    }
+  }
   for (const m of deduped) m.name = ensureNameIncludesId(m.name, m.id)
   if (state) {
     const next = new Set(state.explicitDisabled ?? [])
@@ -3936,26 +4034,37 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
   const configModel = (m) => {
     const rawContext = m.context ?? staticContextOf(m.id)
     const limits = modelLimits({ context: rawContext, output: MAX_OUTPUT_TOKENS, tag: m.tag })
+    const reasoning = !NO_THINKING_MODELS.test(String(m.id))
     return {
       name: ensureNameIncludesId(m.name ?? m.id, m.id),
       ...(limits.limit ? { limit: limits.limit } : {}),
       ...(limits.tag ? { tag: limits.tag } : {}),
       tool_call: true,
+      toolcall: true,
       // Text only (TEXT_ONLY): said, not left out, so an agent sends no image.
       attachment: false,
+      reasoning,
       modalities: { input: ["text"], output: ["text"] },
     }
   }
 
   const modelOf = (provider, live, state) => {
     const base = provider.models?.[live.id] ?? {}
+    const baseCaps = base.capabilities ?? {}
+    const noThinking = NO_THINKING_MODELS.test(String(live.id))
+    const levels = noThinking ? [] : reasoningLevelsOf(live.efforts)
     const capabilities = {
       temperature: true, toolcall: true, output: { text: true }, attachment: false,
-      ...(base.capabilities ?? {}),
-      ...(live.reasoning ? { reasoning: true } : {}),
+      ...baseCaps,
+      ...(live.reasoning || levels.length > 0 ? { reasoning: true } : {}),
       // what the user's own config says of a kind stands; the rest is text only
-      input: { ...TEXT_ONLY.input, ...(base.capabilities?.input ?? {}) },
+      input: { ...TEXT_ONLY.input, ...(baseCaps.input ?? {}) },
+      efforts: levels,
     }
+    if (noThinking) capabilities.reasoning = false
+    const image = capabilities.input?.image === true
+    capabilities.attachment = image
+    const variants = variantsOfEfforts(levels)
     // magpie's own fields: `free` (from the free daily pool, the same answer
     // the signed `maas_type: benefit` header follows, so a model never shows
     // as free while billed as paid) and `rate` (the credits a request costs,
@@ -3968,9 +4077,15 @@ export const CodeArtsAuthPlugin = async (_ctx = {}, options = {}) => {
       ...base,
       id: live.id,
       name: ensureNameIncludesId(live.name || base.name || live.id, live.id),
+      tool_call: true,
+      toolcall: true,
+      attachment: image,
+      reasoning: capabilities.reasoning === true,
+      modalities: { input: image ? ["text", "image"] : ["text"], output: ["text"] },
       capabilities,
       free,
     }
+    if (variants) next.variants = variants
     if (limits.limit) next.limit = limits.limit
     else delete next.limit
     if (limits.tag) next.tag = limits.tag
@@ -4418,7 +4533,7 @@ export const _internal = {
   isDeadRefreshToken, isPermanentRefreshFailure, nearExpiry, persistCredential,
   buildOAuthLoginUrl, buildPortalLoginResultUrl,
   startOAuthCallbackServer, listenOnCallbackPort, startOAuthFlow, isSignedHostUrl, hostOf, SIGNED_HOSTS, signFor, traceQueueCall,
-  BENEFIT_CLAIM_URL, AGENT_LIST_URL, AGENT_DETAIL_URL, CODE_AGENT_ID,
+  BENEFIT_CLAIM_URL, AGENT_LIST_URL, AGENT_DETAIL_URL, THINKING_VARIANTS_URL, CODE_AGENT_ID,
   canonicalQuery, beijingDay, nextBeijingMidnight, vendorDate, creditRateOf,
   claimBenefit, ensureBenefitClaimed, parseAgentModel, fetchAgentModels,
   readGrants, recordGrant, readUnconfirmed, recordUnconfirmed, grantExpiry, grantBatches, soonestLapse, fetchCreditBatches,
@@ -4431,7 +4546,7 @@ export const _internal = {
   peekAnswer, completionFromChunks, createConcurrencyGate, delay, retryDelayMs,
   isRegularModel, queueInfoOf, waitInQueue, TRACE_QUEUE_URL, SESSION_HEADER,
   snapRequest, dailyCheckin,
-  parseModelInfo, extractArray, fetchRemoteModels, dedupeAliases, shortAccountName, creditWindow, benefitWindow, usageFromStatistics,
+  parseModelInfo, extractArray, fetchRemoteModels, fetchThinkingVariants, dedupeAliases, shortAccountName, creditWindow, benefitWindow, usageFromStatistics,
   // round-3 hardening helpers (tests / doctor)
   DEFAULT_FIRST_BYTE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS, MODELS_CACHE_TTL_MS, COOLDOWN_MAX_MS,
   echoedModelOf, normalizeEvent, normalizeCompletion, normalizeSseStream, doubleWriteReasoning,

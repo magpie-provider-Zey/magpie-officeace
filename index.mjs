@@ -54,6 +54,7 @@ import { readOfficeAceAccounts, pickOfficeAceCredential, officeAceAuthFile } fro
 import { chooseLoginMethod, createBrowserLogin, createBuiltinLogin, LOGIN_KIND_BROWSER } from "./src/login-method.mjs"
 import { probeClientLogin } from "./src/officeace-client.mjs"
 import { initAutoMaintenance } from "./src/auto-maintenance.mjs"
+import { autoRenewEnabled, ensureOfficeAceAutoRenew, AUTO_RENEW_OPTION_KEY } from "./src/auto-renew.mjs"
 import { redactSummary, redactText } from "./src/redact.mjs"
 import { openConsoleWindow, waitForLoginAndSave, loadSavedCookies, primeSession, closeWindow, CONSOLE_URL } from "./src/console-browser.mjs"
 import { launchIsolatedLogin } from "./src/isolated-login.mjs"
@@ -381,7 +382,8 @@ async function officeAceRequestedModel(input, init) {
   return modelOfBody(body) ?? ""
 }
 
-export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
+export const OfficeAceAuthPlugin = async (_ctx = {}, options = {}) => {
+  const client = _ctx?.client
   // 自动更新会 spawn `magpie plugin update`（外部写动作）：默认关闭，
   // 仅 options.autoUpdate === true 或 MAGPIE_OFFICEACE_AUTO_UPDATE=1 时开启。
   const autoUpdate = options?.autoUpdate === true || String(process.env.MAGPIE_OFFICEACE_AUTO_UPDATE || "") === "1"
@@ -403,6 +405,45 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
     ...(typeof options?.claimTrialPackage === "function" ? { claimTrialPackage: options.claimTrialPackage } : {}),
   }
   const maybeTrial = (cred) => (autoTrialClaim ? ensureTrialPackage(cred, trialDeps).catch(() => ({ status: "failed" })) : Promise.resolve({ status: "disabled" }))
+  // 自动续费保活：只调用华为云费用中心官方 AutoRenewalResources 开关，不直接下单/扣款。
+  // 安全默认：Magpie 界面开关（auth.options.auto_renew）、options.autoRenew === true
+  // 或 MAGPIE_OFFICEACE_AUTO_RENEW=1 才开启；MAGPIE_OFFICEACE_NO_AUTO_RENEW=1 强制关闭。
+  // 界面开关在每次检查时实时读取，切换后不用重启宿主。
+  const autoRenewSwitchOn = () => {
+    try { return _ctx?.magpie?.option?.(PROVIDER, AUTO_RENEW_OPTION_KEY) === true } catch { return false }
+  }
+  const autoRenewDeps = {
+    fetcher: maasFetcher,
+    ...(Number.isFinite(options?.autoRenewCheckTtlMs) && options.autoRenewCheckTtlMs >= 0
+      ? { cacheTtlMs: options.autoRenewCheckTtlMs }
+      : {}),
+    ...(Number.isInteger(options?.autoRenewTimes) ? { autoRenewTimes: options.autoRenewTimes } : {}),
+    ...(typeof options?.autoRenewPeriodType === "string" ? { periodType: options.autoRenewPeriodType } : {}),
+  }
+  const maybeAutoRenew = async (cred) => {
+    if (!autoRenewEnabled(options, process.env, autoRenewSwitchOn())) return { status: "disabled" }
+    const result = await ensureOfficeAceAutoRenew(cred, {
+      ...autoRenewDeps,
+      enabled: true,
+      env: process.env,
+    }).catch((e) => ({
+      status: "failed",
+      stage: "exception",
+      errorMsg: redactSummary(e?.message ?? e, 160),
+    }))
+    if (result.status !== "already-on" && result.status !== "disabled" && !result.cached) {
+      const detail =
+        result.status === "failed"
+          ? `：${[result.errorCode, result.stage, result.errorMsg].filter(Boolean).join(" ")}`
+          : result.status === "no-resource"
+            ? "：当前账号没有 OfficeAce 包年包月主资源"
+            : result.status === "not-active"
+              ? "：资源不在使用中，未开启"
+              : ""
+      log(`自动续费检查：${result.status}${detail}`)
+    }
+    return result
+  }
   // 受控浏览器（持久 profile）：默认真起一个 Chromium；测试可注入。
   const openConsole = typeof options?.openConsole === "function" ? options.openConsole : openConsoleWindow
   const waitConsoleLogin =
@@ -504,6 +545,29 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
       icon: ICON,
       maxConcurrency: 3,
       refreshLead: EXPIRY_LEAD_MS,
+
+      // 供应商设置页的开关（magpie auth.options #2038）：
+      // 默认关闭；开启前弹确认，说明会自动扣款续费。
+      options: [
+        {
+          key: AUTO_RENEW_OPTION_KEY,
+          label: "自动续费保活",
+          description:
+            "开启后，插件会用华为云费用中心官方接口给当前账号使用中的 OfficeAce 包年包月主资源打开「自动续费」开关；只设置开关，不立即下单扣款，不会取消已有自动续费。默认关闭。",
+          labels: { zh: "自动续费保活", en: "Auto-renew keepalive" },
+          descriptions: {
+            zh: "开启后，插件会用华为云费用中心官方接口给当前账号使用中的 OfficeAce 包年包月主资源打开「自动续费」开关；只设置开关，不立即下单扣款，不会取消已有自动续费。默认关闭。",
+            en: "When on, the plugin uses Huawei Cloud Billing to enable auto-renew on the active OfficeAce subscription resource. It only flips the official switch: no immediate order or charge, and existing auto-renew is never cancelled. Off by default.",
+          },
+          default: false,
+          confirm: "开启后，华为云会在套餐到期前按官方规则自动扣款续费；请确认账户余额或支付方式可用。",
+          confirms: {
+            zh: "开启后，华为云会在套餐到期前按官方规则自动扣款续费；请确认账户余额或支付方式可用。",
+            en: "When on, Huawei Cloud will charge and renew automatically before expiry under its official rules. Make sure your balance or payment method is available.",
+          },
+          placement: "top",
+        },
+      ],
 
       // ═══ ② 登录 ═══════════════════════════════════════════════════
       /**
@@ -714,27 +778,23 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         const cred = credentialOf(auth)
         if (!cred?.refreshToken) return undefined
 
-        try {
-          const next = await refreshOnce(cred)
-          if (!next) return undefined
-          // 续期会重建凭据：保住只存在于旧记录里的 user_phone；老账号在这里懒补一次
-          const kept = {
-            ...next,
-            ...(cred.user_phone && !next.user_phone ? { user_phone: cred.user_phone } : {}),
-          }
-          const identified = kept.user_phone ? kept : { ...kept, ...(await phoneField(kept)) }
-          if (identified.modelAppKey) forgetMaasPending(identified)
-          return {
-            access: JSON.stringify(identified),
-            refresh: identified.refreshToken ?? cred.refreshToken,
-            expires: Date.parse(identified.expiresAt ?? "") || Date.now() + 3600_000,
-            ...accountIdentityOf(identified),
-          }
-        } catch (e) {
-          // 一次性 refresh_token 被消费 → 标记账号，不再重试直到重新登录
-          throw Object.assign(new Error("OfficeAce 续期失败，请重新登录"), {
-            signIn: "expired",
-          })
+        // `refreshOnce` 只在服务端明确判定 refresh_token 作废（STS5.1806 / 已过期 /
+        // 已使用）或本地凭据无法续期时抛 `signIn: "expired"`；网络、超时、5xx、
+        // DPoP 临时错误保留登录态，原样抛给宿主按退避稍后重试（不能一律当成重新登录）。
+        const next = await refreshOnce(cred)
+        if (!next) return undefined
+        // 续期会重建凭据：保住只存在于旧记录里的 user_phone；老账号在这里懒补一次
+        const kept = {
+          ...next,
+          ...(cred.user_phone && !next.user_phone ? { user_phone: cred.user_phone } : {}),
+        }
+        const identified = kept.user_phone ? kept : { ...kept, ...(await phoneField(kept)) }
+        if (identified.modelAppKey) forgetMaasPending(identified)
+        return {
+          access: JSON.stringify(identified),
+          refresh: identified.refreshToken ?? cred.refreshToken,
+          expires: Date.parse(identified.expiresAt ?? "") || Date.now() + 3600_000,
+          ...accountIdentityOf(identified),
         }
       },
 
@@ -856,6 +916,8 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
         const cred = await hydratedCredential(stored, maasFetcher)
         // 「个人体验版」：缺 trial SKU 时自动免费开通（每进程每账号只尝试一次）
         await maybeTrial(cred)
+        // 付费套餐自动续费保活（默认关闭；只开官方自动续费开关，不直接下单）
+        await maybeAutoRenew(cred)
 
         // 没有模型网关信息（modelAppKey）：卡片上用 plan 标明，只影响显示。
         // ⚠ **不要**给 signIn: "expired" —— 那会让 magpie 显示「已退出登录 —
@@ -914,7 +976,10 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
             }
           }
 
-          return await checkin(use)
+          const checked = await checkin(use)
+          // 每天签到顺带检查一次自动续费开关（默认关闭；只在已开启时读/写 BSS）
+          await maybeAutoRenew(use)
+          return checked
         } catch (e) {
           return { outcome: "failed", message: redactSummary(e?.message ?? e, 300) }
         }
@@ -1055,6 +1120,9 @@ export const _internal = {
   modelInfoCache,
   ensureTrialPackage,
   trialClaimCache,
+  autoRenewEnabled,
+  ensureOfficeAceAutoRenew,
+  AUTO_RENEW_OPTION_KEY,
   shortUserName,
   chooseLoginMethod,
   createBrowserLogin,

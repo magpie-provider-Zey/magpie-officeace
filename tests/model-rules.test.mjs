@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { combineTags, ensureNameIncludesId, idKey, mergeContextTag, modelLimits, stripContextTag } from "../src/model-limits.mjs"
 import { liveModels, modelEntry, staticModels } from "../src/models.mjs"
 import { clearTokenRatesCache, fetchCatalog, fetchTokenRates } from "../src/api.mjs"
-import { chatFetch, modelOfBody } from "../src/chat.mjs"
+import { chatFetch, modelOfBody, stripPrefix } from "../src/chat.mjs"
 import { OfficeAceAuthPlugin } from "../index.mjs"
 
 const BASE = "https://officeace-test.example.test"
@@ -214,6 +214,93 @@ test("OfficeAce liveModels/fetchCatalog：布尔字符串与字段名大小写�
     const catalog = await fetchCatalog(credOf({ accountId: "filter-flags", access: "AK-FLAGS" }))
     assert.deepEqual(catalog.map((m) => m.id), ["ok"])
   })
+})
+
+test("OfficeAce 静态表能力：看图/模态/思考档按模型声明，不伪造档位", () => {
+  const models = staticModels(BASE)
+  const expected = {
+    "glm-5.3-flash": { image: true, efforts: ["low", "high", "max"] },
+    "deepseek-v4.1-flash-1017": { image: true, efforts: ["none", "low", "high", "max"] },
+    "deepseek-v4-flash-0731": { image: false, efforts: [] },
+    "glm-5.1": { image: false, efforts: [] },
+    "glm-5.2": { image: false, efforts: ["none", "high", "max"] },
+    "glm-5.3": { image: false, efforts: ["low", "high", "max"] },
+    "kimi-k3": { image: true, efforts: ["low", "high", "max"] },
+  }
+  for (const [id, want] of Object.entries(expected)) {
+    const m = models[id]
+    assert.ok(m, `${id} 缺失`)
+    assert.equal(m.attachment, want.image, `${id} attachment`)
+    assert.equal(m.reasoning, true, `${id} reasoning`)
+    assert.equal(m.tool_call, true, `${id} tool_call`)
+    assert.deepEqual(m.modalities, { input: want.image ? ["text", "image"] : ["text"], output: ["text"] }, `${id} modalities`)
+    assert.equal(m.capabilities.reasoning, true, `${id} capabilities.reasoning`)
+    assert.equal(m.capabilities.attachment, want.image, `${id} capabilities.attachment`)
+    assert.deepEqual(m.capabilities.input, { text: true, image: want.image, audio: false, video: false, pdf: false }, `${id} input`)
+    assert.deepEqual(m.capabilities.efforts, want.efforts, `${id} efforts`)
+    if (want.efforts.length > 0) {
+      assert.deepEqual(Object.keys(m.variants).sort(), [...want.efforts].sort(), `${id} variants`)
+      for (const level of want.efforts) assert.equal(m.variants[level].reasoningEffort, level, `${id}.${level}`)
+    } else {
+      assert.equal(m.variants, undefined, `${id} 不应伪造思考档`)
+    }
+  }
+  assert.equal("none" in models["glm-5.3"].variants, false, "GLM-5.3 不能关闭思考")
+})
+
+test("OfficeAce liveModels：按 raw id 补能力，未知模型保持纯文本且不伪造档位", () => {
+  const models = liveModels(
+    [
+      { id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" },
+      { id: "glm-5.1", name: "GLM-5.1" },
+      { id: "unknown-model", name: "Unknown" },
+    ],
+    BASE,
+    null,
+  )
+  assert.equal(models["deepseek-v4.1-flash-1017"].capabilities.input.image, true)
+  assert.deepEqual(models["deepseek-v4.1-flash-1017"].capabilities.efforts, ["none", "low", "high", "max"])
+  assert.equal(models["glm-5.1"].capabilities.input.image, false)
+  assert.equal(models["glm-5.1"].variants, undefined)
+  assert.equal(models["unknown-model"].capabilities.input.image, false)
+  assert.equal(models["unknown-model"].variants, undefined)
+})
+
+test("OfficeAce stripPrefix：思考档字段归一为 reasoning_effort，无档位模型清掉", () => {
+  const camel = JSON.parse(stripPrefix(JSON.stringify({
+    model: "officeace/deepseek-v4.1-flash-1017",
+    reasoningEffort: "High",
+    messages: [],
+  })))
+  assert.equal(camel.model, "deepseek-v4.1-flash")
+  assert.equal(camel.reasoning_effort, "high")
+  assert.equal("reasoningEffort" in camel, false)
+  const header = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.2", messages: [] }), { effort: "MAX" }))
+  assert.equal(header.reasoning_effort, "max")
+  const noEffort = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.1", reasoning_effort: "high", messages: [] })))
+  assert.equal("reasoning_effort" in noEffort, false)
+  const unknown = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/unknown-model", reasoning_effort: "high", messages: [] })))
+  assert.equal(unknown.reasoning_effort, "high", "未知模型保持原样")
+})
+
+test("OfficeAce chatFetch：X-Magpie-Effort 头写入有档位模型的 reasoning_effort", async () => {
+  let sent
+  await withFetch(async (url, init) => {
+    sent = JSON.parse(init.body)
+    return new Response(JSON.stringify({ model: "glm-5.2", choices: [] }), { status: 200, headers: { "content-type": "application/json" } })
+  }, async () => {
+    await chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-magpie-effort": "max" },
+        body: JSON.stringify({ model: "officeace/glm-5.2", messages: [] }),
+      },
+      credential: credOf({ accountId: "reasoning-header" }),
+    })
+  })
+  assert.equal(sent.model, "glm-5.2")
+  assert.equal(sent.reasoning_effort, "max")
 })
 
 // ---- OfficeAce 账号过滤、回退与跨账号缓存 ---------------------------------
@@ -659,4 +746,76 @@ test("OfficeAce chatFetch：缺 content-type 时嗅探 SSE/JSON 归一 model；�
       assert.ok(!out.includes("[DONE]"), `纯文本不能追加 [DONE]：${JSON.stringify(plain)}`)
     }
   }
+})
+
+test("OfficeAce chatFetch：APIG.1009 是模型密钥被拒，不续期且标明登录仍有效", async () => {
+  let renewCalls = 0
+  const handler = async () =>
+    new Response(JSON.stringify({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    })
+  const cred = credOf({ accountId: "bad-app-key" })
+  const res = await withFetch(handler, () =>
+    chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }),
+      },
+      credential: cred,
+      renew: async () => {
+        renewCalls += 1
+        return cred
+      },
+    }),
+  )
+  assert.equal(res.status, 401)
+  assert.equal(renewCalls, 0, "APIG.1009 不该消费一次性 refresh token")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  const body = await res.json()
+  assert.match(body.error.message, /不是登录失效/)
+})
+
+test("OfficeAce chatFetch：非 APIG.1009 的 401 仍续期一次并重试", async () => {
+  let calls = 0
+  let renewCalls = 0
+  const handler = async () => {
+    calls += 1
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error_code: "401", error_msg: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl-retry",
+        model: "glm-5.3",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }
+  const cred = credOf({ accountId: "ordinary-401" })
+  const renewed = { ...cred, modelAppKey: "app-key-new" }
+  const res = await withFetch(handler, () =>
+    chatFetch({
+      input: `${BASE}/v2/chat/completions`,
+      init: {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }),
+      },
+      credential: cred,
+      renew: async () => {
+        renewCalls += 1
+        return renewed
+      },
+    }),
+  )
+  assert.equal(res.status, 200)
+  assert.equal(renewCalls, 1)
+  assert.equal(calls, 2)
 })

@@ -125,14 +125,24 @@ export const API_MODEL_IDS = Object.freeze({
   "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
 })
 
+/**
+ * 能力字段来源（2026-12-18 官方文档核对；OfficeAce 模型网关未逐项实测）：
+ *   - Huawei MaaS 模型列表（2026-12-15）与 OpenAI 兼容接口（2026-12-15）：
+ *     deepseek-v4.1-flash-1017 / deepseek-v4-flash / glm-5.1 / glm-5.2 / glm-5.3；
+ *   - 智谱官方文档（glm-5.3-flash）：上下文 1M、输出 128K、文本/图片/视频/文件输入、
+ *     思考始终开启、reasoning_effort low/high/max；
+ *   - 月之暗面官方文档（kimi-k3）：上下文 1M、文本/图片/视频输入、思考始终开启、
+ *     reasoning_effort low/high/max；
+ *   - efforts 只写上游接受的档位；不支持的模型不写 variants，避免假旋钮。
+ */
 export const FALLBACK_MODELS = {
-  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000 },
-  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576 },
-  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000 },
-  "glm-5.1": { name: "GLM-5.1", context: 202_752 },
-  "glm-5.2": { name: "GLM-5.2", context: 1_000_000 },
-  "glm-5.3": { name: "GLM-5.3", context: 1_000_000 },
-  "kimi-k3": { name: "Kimi-K3", context: 1_048_576 },
+  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, image: true, reasoning: true, efforts: ["low", "high", "max"] },
+  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576, image: true, reasoning: true, efforts: ["none", "low", "high", "max"] },
+  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000, image: false, reasoning: true, efforts: [] },
+  "glm-5.1": { name: "GLM-5.1", context: 202_752, image: false, reasoning: true, efforts: [] },
+  "glm-5.2": { name: "GLM-5.2", context: 1_000_000, image: false, reasoning: true, efforts: ["none", "high", "max"] },
+  "glm-5.3": { name: "GLM-5.3", context: 1_000_000, image: false, reasoning: true, efforts: ["low", "high", "max"] },
+  "kimi-k3": { name: "Kimi-K3", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "high", "max"] },
 }
 
 /**

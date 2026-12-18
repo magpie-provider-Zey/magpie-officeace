@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## 0.3.9-local.20261218-r10 — 2026-12-18 模型能力目录补全（输入模态 / 思考档）
+
+- `src/model-limits.mjs`：新增宿主推理档词表 `HOST_REASONING_LEVELS`、`reasoningLevelsOf()`、`variantsOfEfforts()`，过滤未知档位并生成 OpenCode `variants`。
+- `src/constants.mjs`：OfficeAce `FALLBACK_MODELS` 补 `image` / `reasoning` / `efforts`；`glm-5.3-flash`、`deepseek-v4.1-flash-1017`、`kimi-k3` 声明图片输入；`deepseek-v4.1-flash-1017` 为 `none/low/high/max`，`glm-5.3` / `glm-5.3-flash` / `kimi-k3` 为 `low/high/max`，`glm-5.2` 为 `none/high/max`，`glm-5.1` / `deepseek-v4-flash-0731` 只声明思考开、不列强度档。
+- `src/models.mjs`：新增 `officeAceModelCapabilitiesOf()`；模型条目写顶层 `tool_call`/`toolcall`/`attachment`/`reasoning`/`modalities` 与 `capabilities.{efforts,attachment,input}`；有档位才写 `variants`（无档位不再写空对象）。
+- `src/chat.mjs`：`stripPrefix` 将 `reasoning_effort` / `reasoningEffort` / `reasoning.effort` / `X-Magpie-Effort` 归一为顶层小写 `reasoning_effort`；已知无档位模型清掉该字段；未知模型原样透传。
+- `src/codearts/index.mjs`：新增 `fetchThinkingVariants()` 调用网关 `POST /v1/model/thinking-variants`，按账号动态读取档位并写入 `provider.models`；`configModel` / `modelOf` 补 `toolcall`、`reasoning`、`modalities`，`glm-5.3` 系列强制 `reasoning:false`；`prepareChatBody` 归一思考档、GLM-5.3 清理字段；loader 读取 `X-Magpie-Effort`，400 点名 `reasoning_effort` 时去掉重试一次，并新增 `_internal` 导出。
+- 测试与文档：`tests/model-rules.test.mjs` +4、`tests/codearts.test.mjs` +4（共 457 项）；`scripts/doctor.mjs` +4 → 71 项；README / docs/internals.md / NOTICE.md / STATE.md 同步官方规格来源与未实测边界。证据档：静态 + 离线 mock；OfficeAce 网关逐模型输入/档位未实测，CodeArts 动态档位接口按公开协议实现、未对真实账号重新请求。
+
+## 0.3.9-local.20261218-r9 — 2026-12-18 OfficeAce 自动续费界面开关
+
+- `index.mjs` 的 `auth.options` 新增开关 `auto_renew`（显示名「自动续费保活」，`default: false`，`placement: "top"`，带 `confirm`/`confirms` 扣款确认文案）；Magpie 供应商设置页可直接看到并切换。
+- 运行时每次 `usage()` / 每日签到检查都实时读取 `magpie.option("officeace", "auto_renew")`，切换开关不用重启宿主；`autoRenewEnabled(options, env, switchOn)` 支持界面开关、`options.autoRenew===true`、`MAGPIE_OFFICEACE_AUTO_RENEW=1` 任一开启，`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 永远优先关闭。
+- 仅声明与接通界面开关；开启后仍只调用华为云 BSS 官方接口设置自动续费开关，不立即下单/扣款，不取消已有自动续费。默认关闭，未改动当前账号计费设置。
+- 测试：`tests/auto-renew.test.mjs` 新增 2 条（开关声明格式/默认关/确认文案/置顶；运行时读取开关关闭不发请求、打开触发 BSS），共 15 条；`scripts/doctor.mjs` 新增 2 项开关键与 kill switch 检查（67 项）。仓库测试 449 pass / 0 fail。
+
+## 0.3.9-local.20261218-r8 — 2026-12-18 OfficeAce 可选自动续费保活
+
+- 新增 `src/auto-renew.mjs`：用华为云费用中心官方 BSS 接口查询账号包年包月主资源（`POST /v2/orders/suscriptions/resources/query`），只挑 `service_type_code=hws.service.type.agentarts` 且 `resource_spec_code` 含 `officeace` 的主资源；对使用中（`status=2`）资源调用 `POST /v2/orders/subscriptions/resources/autorenew/{resource_id}` 打开自动续费（`expire_policy=3`），只设置开关、不立即下单扣款、不取消已有自动续费；不传 `period_type` 时沿用资源原订购周期。
+- 安全默认：`options.autoRenew===true` 或 `MAGPIE_OFFICEACE_AUTO_RENEW=1` 才启用；`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 强制关闭。已开启、资源过期/冻结、没有 OfficeAce 资源、缺少凭据时不发写请求；6 小时 TTL 缓存，失败 15 分钟重试；错误脱敏且不抛异常；`usage()` 与每日 `checkin` 顺带检查。
+- 测试：新增 `tests/auto-renew.test.mjs` 13 条；`scripts/doctor.mjs` 新增 3 项默认关闭/显式开启/kill switch 断言；仓库测试 447 pass / 0 fail、doctor 65 pass / 0 fail、语法检查通过。
+- 验证档：BSS 只读资源列表在本机真实凭据上实测 200（AgentArts/OfficeAce 主资源 `status=2`、`expire_policy=0`）；`AutoRenewalResources` 写接口按官方文档实现并做离线 mock，**未在真实账号上执行写操作**。
+
+## 0.3.9-local.20261218-r7 — 2026-12-18 OfficeAce 续期 / 401 掉登录误判修复
+
+- `src/login.mjs`：新增 `isDeadRefreshToken()`；只有服务端明确 `STS5.1806` / `invalid refresh token` / `refresh code has expired` / `refresh token has been used` / `invalid_grant` 才抛 `signIn: "expired"`。网络错误、超时、5xx、`STS5.1804` DPoP proof 过期、响应异常等保留登录态，交给宿主按退避重试。
+- `index.mjs` 的 `auth.refresh`：移除 catch-all，不再把任意续期异常统一包成「需要重新登录」；永久失效只由 `refreshOnce` 明确抛出。
+- `src/chat.mjs` 的 `chatFetch`：`APIG.1009` 是模型网关 Basic AppKey/AppSecret 被拒，不触发 `renew()`（避免白耗一次性 refresh token），并在错误响应带 `x-magpie-sign-in: kept`，避免宿主把续期后的 401 标记为登录失效；普通 401 仍续期一次重试。
+- 测试：新增 6 条（`refresh-client` 3、`model-rules` 2、`maas` 1）；仓库 `node --test` 434 pass / 0 fail。
+- 背景：`STATE.md` 2026-12-18 的调查确认 12/17 掉登录是 catch-all 误判、12/18 掉登录是 `APIG.1009` 的 401 触发续期后被宿主标成掉线。
+
 ## 0.3.9-local.20261218-r6 — 2026-12-18 OfficeAce DeepSeek-V4.1-Flash 版本对齐（公开 id + 映射 + 回显）
 
 - 红线五件套：`deepseek-v4.1-flash` 对齐为公开 id `deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；旧 id `deepseek-v4.1-flash` 继续作请求别名；`staticModels` / `liveModels` / `fetchCatalogDetailed` / loader 拦截 / 回显全链路支持公开 id 与 raw id 解耦（`PUBLIC_MODEL_IDS` / `API_MODEL_IDS`、`publicModelIdOf` / `apiModelIdOf`）。

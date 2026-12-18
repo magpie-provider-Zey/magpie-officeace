@@ -850,3 +850,35 @@ test("models：同一个 401 但条目不是 APIG.1009 时仍按登录失效处�
   )
   assert.equal(typeof fetchCatalog, "function")
 })
+
+test("auth.refresh：网络/临时失败保留登录态，只有 STS5.1806 标记登录失效", async () => {
+  const { generateDpopKeyPair } = await import("../src/crypto.mjs")
+  const key = await generateDpopKeyPair()
+  const cred = {
+    ...withMaas,
+    refreshToken: "RT-LIVE",
+    dpopPrivateJwk: key.privateJwk,
+    user_phone: "186****8246",
+    expiresAt: new Date(Date.now() + 2 * 3600_000).toISOString(),
+  }
+  const auth = { ...record(cred), refresh: "RT-LIVE" }
+  const plugin = await OfficeAceAuthPlugin({}, { authFile: tempAuthFile(), fetch: noModelInfo })
+  const realFetch = globalThis.fetch
+  const realWarn = console.warn
+  console.warn = () => {}
+  try {
+    globalThis.fetch = async () => {
+      throw new TypeError("fetch failed")
+    }
+    await assert.rejects(plugin.auth.refresh(auth), (e) => e?.signIn !== "expired")
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ error_code: "STS5.1806", error_msg: "invalid refresh token: 'refresh code has expired'" }),
+        { status: 400 },
+      )
+    await assert.rejects(plugin.auth.refresh(auth), (e) => e?.signIn === "expired")
+  } finally {
+    globalThis.fetch = realFetch
+    console.warn = realWarn
+  }
+})

@@ -237,3 +237,28 @@ export function isCustomOrTenantModel(obj) {
 }
 
 export { MAX_TAG_CHARS }
+
+// Host (magpie 0.1.4737) only forwards these reasoning-effort names; any other
+// variant key shows in the UI but is silently dropped before the request.
+export const HOST_REASONING_LEVELS = Object.freeze([
+  "none", "min", "minimal", "low", "medium", "high", "xhigh", "max", "fast", "priority",
+])
+const HOST_REASONING_SET = new Set(HOST_REASONING_LEVELS)
+
+/** Keep only host-recognised reasoning levels, lower-cased, in order, deduplicated. */
+export function reasoningLevelsOf(values) {
+  const out = []
+  for (const value of Array.isArray(values) ? values : []) {
+    const level = String(value ?? "").trim().toLowerCase()
+    if (!level || !HOST_REASONING_SET.has(level) || out.includes(level)) continue
+    out.push(level)
+  }
+  return out
+}
+
+/** Reasoning levels → OpenCode `variants` shape; undefined when there are none. */
+export function variantsOfEfforts(efforts) {
+  const levels = reasoningLevelsOf(efforts)
+  if (levels.length === 0) return undefined
+  return Object.fromEntries(levels.map((level) => [level, { reasoningEffort: level }]))
+}

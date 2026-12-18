@@ -290,6 +290,20 @@ test("prepareChatBody reshapes a chat into what the gateway accepts and meters",
   assert.equal(x.prepareChatBody(null), null)
 })
 
+test("prepareChatBody normalises reasoning effort spellings and keeps GLM-5.3 without it", () => {
+  const camel = x.prepareChatBody({ model: "GLM-5.2", messages: [], reasoningEffort: "MAX" })
+  assert.equal(camel.body.reasoning_effort, "max")
+  assert.equal("reasoningEffort" in camel.body, false)
+  const nested = x.prepareChatBody({ model: "deepseek-v4.1-flash", messages: [], reasoning: { effort: "low" } })
+  assert.equal(nested.body.reasoning_effort, "low")
+  assert.equal("reasoning" in nested.body, false)
+  const header = x.prepareChatBody({ model: "GLM-5.2", messages: [] }, { effort: "high" })
+  assert.equal(header.body.reasoning_effort, "high")
+  const glm = x.prepareChatBody({ model: "glm-5.3", messages: [], reasoning_effort: "max" })
+  assert.equal("reasoning_effort" in glm.body, false)
+  assert.deepEqual(glm.body.thinking, { type: "disabled" })
+})
+
 test("MAX_OUTPUT_TOKENS pins the /api/v1 output range at 32000", () => {
   // Measured against the live gateway on 2026-11-13 (deepseek-v4.1-flash,
   // kimi-k3.1-pro, glm-5.3, openpangu-2.0-pro): 32000 answers 200, 32001..32768
@@ -889,6 +903,37 @@ test("fetchRemoteModels merges both endpoints, filters VL, and keeps the publish
   // Everything gateway/config publishes is a free model.
   assert.deepEqual(models.map((m) => m.benefit === true), [true, true, false])
   assert.ok(seen.every((s) => String(s.auth).startsWith("SDK-HMAC-SHA256")))
+})
+
+test("fetchThinkingVariants posts the PromptCenter request and keeps host levels", async () => {
+  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
+  const seen = []
+  const fetcher = async (url, init) => {
+    seen.push({
+      url: String(url),
+      method: init?.method,
+      headers: new Headers(init?.headers),
+      body: JSON.parse(new TextDecoder().decode(init.body)),
+    })
+    return new Response(JSON.stringify({
+      variants: {
+        "GLM-5.2": { strengths: ["high", "max"], default_strength: "high" },
+        "deepseek-v4.1-flash": { strengths: ["low", "high", "max", "off"] },
+        "openpangu-2.0-pro": { strengths: [] },
+      },
+    }), { status: 200 })
+  }
+  const levels = await x.fetchThinkingVariants(cred, fetcher, ["GLM-5.2", "deepseek-v4.1-flash", "openpangu-2.0-pro"])
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, x.THINKING_VARIANTS_URL)
+  assert.equal(seen[0].method, "POST")
+  assert.equal(seen[0].headers.get("agent-type"), "PromptCenter")
+  assert.equal(seen[0].headers.get("x-language"), "zh-cn")
+  assert.match(seen[0].headers.get("authorization"), /^SDK-HMAC-SHA256 /)
+  assert.deepEqual(seen[0].body, { model_names: ["GLM-5.2", "deepseek-v4.1-flash", "openpangu-2.0-pro"] })
+  assert.deepEqual(levels.get("glm-5.2"), ["high", "max"])
+  assert.deepEqual(levels.get("deepseek-v4.1-flash"), ["low", "high", "max"], "宿主词表外的 off 被过滤")
+  assert.equal(levels.has("openpangu-2.0-pro"), false)
 })
 
 test("signedGet returns undefined on a non-2xx response", async () => {
@@ -1544,6 +1589,9 @@ test("every model says it takes text alone, so an agent sends it no image", asyn
     assert.deepEqual(m.modalities, { input: ["text"], output: ["text"] }, id)
     assert.equal(m.attachment, false, id)
   }
+  assert.equal(config.provider.codearts.models["GLM-5.2"].reasoning, true)
+  assert.equal(config.provider.codearts.models["glm-5.3-flash"].reasoning, false, "GLM-5.3 系列固定关闭 thinking")
+  assert.equal(config.provider.codearts.models["GLM-5.2"].variants, undefined, "静态表不伪造档位")
 
   const cred = await makeCred()
   const listed = await CodeArtsAuthPlugin({ client: {} }, { fetch: modelsFetcher([], { agents: agentList, detail: agentDetail }) })
@@ -1854,6 +1902,27 @@ test("a model that refuses the injected thinking parameter gets the caller's req
   assert.equal(res.status, 200)
   assert.deepEqual(bodies[0].thinking, { type: "enabled" })
   assert.equal("thinking" in bodies[1], false)
+})
+
+test("loader maps X-Magpie-Effort to reasoning_effort and retries once without it on a 400", async () => {
+  const cred = await makeCred()
+  const bodies = []
+  const fetcher = async (url, init) => {
+    bodies.push(JSON.parse(new TextDecoder().decode(init.body)))
+    if (bodies.length === 1) {
+      return new Response('{"error_code":"InferHub.001001005.400","error_msg":"unknown field: reasoning_effort"}', { status: 400 })
+    }
+    return sseResponse(okStream)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const init = chatInit({ model: "GLM-5.2", messages: [], stream: true })
+  init.headers["x-magpie-effort"] = "max"
+  const res = await loaded.fetch(CHAT_URL, init)
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(bodies[0].reasoning_effort, "max")
+  assert.equal("reasoning_effort" in bodies[1], false)
 })
 
 test("other upstream errors pass through untouched", async () => {
@@ -2482,6 +2551,34 @@ const agentDetail = {
     ],
   },
 }
+
+test("provider.models declares only the thinking levels the gateway returns", async () => {
+  const cred = await makeCred()
+  const baseFetch = modelsFetcher([], { agents: agentList, detail: agentDetail })
+  const fetcher = async (url, init) => {
+    if (String(url) === x.THINKING_VARIANTS_URL) {
+      return new Response(JSON.stringify({
+        variants: {
+          "GLM-5.2": { strengths: ["high", "max"] },
+          "glm-5.3": { strengths: ["low", "high", "max"] },
+          "glm-5.3-flash": { strengths: ["low", "high", "max"] },
+          "deepseek-v4-flash-0731": { strengths: ["low", "high", "max"] },
+          "openpangu-2.0-pro": { strengths: [] },
+        },
+      }), { status: 200 })
+    }
+    return baseFetch(url, init)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const models = await plugin.provider.models({ models: {} }, { auth: makeAuth(cred) })
+  assert.deepEqual(Object.keys(models["GLM-5.2"].variants).sort(), ["high", "max"])
+  assert.deepEqual(models["GLM-5.2"].capabilities.efforts, ["high", "max"])
+  assert.deepEqual(Object.keys(models["deepseek-v4-flash-0731"].variants).sort(), ["high", "low", "max"])
+  assert.equal(models["glm-5.3"].capabilities.reasoning, false)
+  assert.equal(models["glm-5.3"].variants, undefined, "GLM-5.3 固定关闭 thinking，不声明档位")
+  assert.equal(models["glm-5.3-flash"].capabilities.reasoning, false)
+  assert.equal(models["glm-5.3-flash"].variants, undefined)
+})
 
 test("provider.models: free models once claimed, rates and parameters from the CodeAgent", async () => {
   const cred = await makeCred()

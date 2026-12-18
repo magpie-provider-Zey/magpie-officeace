@@ -124,6 +124,25 @@ export async function runDoctor({
       add(officeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && officeModels["glm-5.3-flash"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3-flash"] ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.limit?.context === 1_000_000, "OfficeAce 1,048,576 归一为 1,000,000（前端显示 1M）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.limit ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.api?.id === "deepseek-v4.1-flash", "OfficeAce 公开 id 带日期，api.id 保留上游 raw id", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.api ?? {}))
+      const dsv41 = officeModels["deepseek-v4.1-flash-1017"]
+      add(
+        dsv41?.attachment === true && dsv41?.capabilities?.input?.image === true && dsv41?.modalities?.input?.includes("image"),
+        "OfficeAce DeepSeek-V4.1-Flash-1017 声明图片输入",
+        JSON.stringify({ attachment: dsv41?.attachment, input: dsv41?.capabilities?.input, modalities: dsv41?.modalities }),
+      )
+      add(
+        JSON.stringify(Object.keys(dsv41?.variants ?? {}).sort()) === JSON.stringify(["high", "low", "max", "none"])
+          && JSON.stringify(dsv41?.capabilities?.efforts) === JSON.stringify(["none", "low", "high", "max"]),
+        "OfficeAce DeepSeek-V4.1-Flash-1017 思考档与官方一致（none/low/high/max）",
+        JSON.stringify({ variants: dsv41?.variants, efforts: dsv41?.capabilities?.efforts }),
+      )
+      add(
+        officeModels["glm-5.1"]?.variants === undefined
+          && officeModels["glm-5.1"]?.capabilities?.input?.image === false
+          && officeModels["glm-5.3"]?.variants?.none === undefined,
+        "OfficeAce 无档位模型不伪造 variants，GLM-5.3 不提供关闭档",
+        JSON.stringify({ glm51: officeModels["glm-5.1"]?.variants, glm53: officeModels["glm-5.3"]?.variants }),
+      )
       add(Object.values(officeModels).every((m) => m?.limit?.output === undefined), "OfficeAce 静态模型不猜输出上限", "上游无输出来源时不能猜 128K")
       const codeCfg = {}
       await codearts.config(codeCfg)
@@ -132,6 +151,13 @@ export async function runDoctor({
       add(codeModels["GLM-5.2"]?.limit?.context === 202752 && codeModels["GLM-5.2"]?.tag === "203K", "CodeArts <1M 保留真实 context 并带 K tag（203K）", JSON.stringify(codeModels["GLM-5.2"]?.limit ?? {}))
       add(codeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && codeModels["glm-5.3-flash"]?.tag === undefined, "CodeArts >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(codeModels["glm-5.3-flash"] ?? {}))
       add(codeModels["GLM-5.1"]?.limit?.context === undefined, "CodeArts 无真实 context 的模型不写 context", JSON.stringify(codeModels["GLM-5.1"]?.limit ?? {}))
+      add(
+        codeModels["GLM-5.2"]?.reasoning === true
+          && codeModels["glm-5.3-flash"]?.reasoning === false
+          && codeModels["GLM-5.2"]?.variants === undefined,
+        "CodeArts 静态模型声明思考能力、GLM-5.3 固定关闭且不伪造档位",
+        JSON.stringify({ glm52: codeModels["GLM-5.2"], glm53flash: codeModels["glm-5.3-flash"] }),
+      )
       add(codearts.auth.maxConcurrency <= 3 && codearts.auth.maxConcurrency >= 1, "CodeArts maxConcurrency 不超过供应商 3 会话", String(codearts.auth.maxConcurrency))
       add(codearts.auth.methods.length === 1 && codearts.auth.methods[0].type === "oauth", "CodeArts 登录方式为 OAuth", "methods 不符合")
     } catch (error) {
@@ -148,6 +174,28 @@ export async function runDoctor({
       add(off?.skipped === "disabled", "initAutoMaintenance 默认返回 disabled", JSON.stringify(off))
     } catch (error) {
       add(false, "auto-maintenance 可加载", String(error?.message ?? error))
+    }
+  }
+
+  const autoRenewPath = join(root, "src", "auto-renew.mjs")
+  if (existsSync(autoRenewPath)) {
+    try {
+      const ar = await import(pathToFileURL(autoRenewPath).href)
+      add(ar.autoRenewEnabled({}, {}) === false, "自动续费默认关闭（界面开关、options.autoRenew 或环境变量才开启）", "默认应关闭自动续费")
+      add(ar.autoRenewEnabled({ autoRenew: true }, {}) === true, "自动续费可显式开启", "显式开启未生效")
+      add(
+        ar.autoRenewEnabled({ autoRenew: true }, { MAGPIE_OFFICEACE_NO_AUTO_RENEW: "1" }) === false,
+        "自动续费 kill switch 生效",
+        "kill switch 未生效",
+      )
+      add(ar.AUTO_RENEW_OPTION_KEY === "auto_renew", "自动续费界面开关键为 auto_renew", String(ar.AUTO_RENEW_OPTION_KEY))
+      add(
+        ar.autoRenewEnabled({}, {}, true) === true && ar.autoRenewEnabled({}, { MAGPIE_OFFICEACE_NO_AUTO_RENEW: "1" }, true) === false,
+        "自动续费界面开关可开启且受 kill switch 约束",
+        "界面开关未生效",
+      )
+    } catch (error) {
+      add(false, "auto-renew 模块可加载", String(error?.message ?? error))
     }
   }
 

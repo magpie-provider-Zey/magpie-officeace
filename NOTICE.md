@@ -11,10 +11,12 @@
 - `src/redact.mjs`：新增（Bearer / Basic / JWT / SDK-HMAC 签名串 / 华为云 AK、SK、`security_token`、`refresh_token`、`modelAppKey` / DPoP 私钥 / 手机号脱敏），应用到错误文案、上游正文摘要、登录失败原因、日志与响应头。
 - `src/codearts/index.mjs`：模型回声规则（仅改写已知 / 等价回声）、SSE 逐行规范化与 `[DONE]` 停读、`reasoning_content` / `reasoning` 双写、首包 60 秒与空闲 120 秒超时、429 `Retry-After` 解析与账号冷却、402 / 403 / 404 / 5xx / Timeout / Abort 中文 hint、captcha 如实上报不代解、模型目录 TTL 5 分钟 + single-flight + last-good 缓存、自动邀请默认关闭。
 - `src/redact.mjs` / `src/chat.mjs` / `src/api.mjs` / `src/login.mjs` / `index.mjs`：OfficeAce 错误脱敏、chat 429 冷却、自动更新默认关闭、自动领取个人体验版默认关闭。
-- `src/constants.mjs` / `src/models.mjs` / `src/model-limits.mjs` / `src/api.mjs` / `src/chat.mjs`：OfficeAce 7 个已知模型公开上下文规格与统一归一（>=1M 写 1,000,000，<1M 带 K tag，未知不猜）；`deepseek-v4.1-flash` 版本对齐为公开 id `deepseek-v4.1-flash-1017`、`api.id` 保留上游 raw id、旧 id 作请求别名、转发前映射回 raw id、2xx 回显归一公开 id。
+- `src/constants.mjs` / `src/models.mjs` / `src/model-limits.mjs` / `src/api.mjs` / `src/chat.mjs`：OfficeAce 7 个已知模型公开上下文规格与统一归一（>=1M 写 1,000,000，<1M 带 K tag，未知不猜）；`deepseek-v4.1-flash` 版本对齐为公开 id `deepseek-v4.1-flash-1017`、`api.id` 保留上游 raw id、旧 id 作请求别名、转发前映射回 raw id、2xx 回显归一公开 id；模型条目补 `attachment` / `reasoning` / `modalities` / `capabilities.efforts` 与 `variants`（仅真实档位），请求体思考档字段归一为 `reasoning_effort`。
+- `src/codearts/index.mjs`：补 `POST /v1/model/thinking-variants` 按账号动态读取思考档并写入模型 `variants`；全部非 `-vl` 模型按文本声明；`glm-5.3` 系列固定关闭 thinking；loader 归一 `X-Magpie-Effort`，400 点名 `reasoning_effort` 时回退一次。
 - `src/auto-maintenance.mjs`：默认 `disabled`，仅 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1` 时排期。
+- `src/auto-renew.mjs`：默认关闭；Magpie 供应商设置页开关 `auto_renew`（「自动续费保活」，开启前确认；运行时读取 `magpie.option("officeace", "auto_renew")`）、`options.autoRenew=true` 或 `MAGPIE_OFFICEACE_AUTO_RENEW=1` 时，通过华为云 BSS 官方接口给使用中的 OfficeAce 主资源打开自动续费开关（不立即下单/扣款）。
 - `scripts/doctor.mjs`、`scripts/probe-live.mjs`、`scripts/check-ua.mjs`：只读离线自检、经 3426 的只读探活（拒绝直连 3425）与出站 UA 静态检查。
-- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` 四个测试文件，共 428 项离线测试。
+- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` / `auto-renew` 五个测试文件，共 457 项离线测试。
 - `README.md`、`NOTICE.md`、`CHANGELOG.md`、`docs/internals.md`、`package.json` 元数据、`assets/`、`.github/`、`.gitattributes`、`.gitignore`：仓库文档与元数据整理为本组织仓库风格；不改插件协议与测试语义。
 
 原型与设计参考：本地 `magpie-marvis` 与 `magpie-bohr` 的实现模式。第三轮本地加固未引入新的第三方代码。

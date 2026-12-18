@@ -12,7 +12,14 @@
 // ═══════════════════════════════════════════════════════════════════
 
 import { API_MODEL_IDS, FALLBACK_MODELS, OFFICIAL_MAAS_BASE, PUBLIC_MODEL_IDS } from "./constants.mjs"
-import { ensureNameIncludesId, fieldValueOf, isExplicitlyDisabledModel, modelLimits } from "./model-limits.mjs"
+import {
+  ensureNameIncludesId,
+  fieldValueOf,
+  isExplicitlyDisabledModel,
+  modelLimits,
+  reasoningLevelsOf,
+  variantsOfEfforts,
+} from "./model-limits.mjs"
 
 /** npm 包 → 决定 API 形状 */
 export const NPM = "@ai-sdk/openai-compatible"
@@ -50,6 +57,22 @@ export function apiModelIdOf(value) {
 }
 
 /**
+ * 已知模型的能力声明（按 raw id 查表）。未知模型保持旧行为：纯文本、支持推理链、
+ * 不声明任何思考档位；不要为未知模型猜档位。
+ */
+export function officeAceModelCapabilitiesOf(value) {
+  const raw = apiModelIdOf(value)
+  const bare = stripOfficeAceModelPrefix(value)
+  const known = FALLBACK_MODELS[raw] ?? FALLBACK_MODELS[bare]
+  return {
+    known: Boolean(known),
+    image: known?.image === true,
+    reasoning: known?.reasoning !== false,
+    efforts: reasoningLevelsOf(known?.efforts ?? []),
+  }
+}
+
+/**
  * 构造一个 magpie model 条目。
  *
  * 契约要求：id / name / api:{id,url,npm} / capabilities / cost；
@@ -57,10 +80,27 @@ export function apiModelIdOf(value) {
  * `id` 是公开模型 id，`apiId` 是上游 raw id；公开 id 与 raw id 解耦，
  * 显示名始终按公开 id 校验字母数字。
  */
-export function modelEntry({ id, apiId, name, baseUrl = OFFICIAL_MAAS_BASE, context, output, tag, rate, free }) {
+export function modelEntry({
+  id,
+  apiId,
+  name,
+  baseUrl = OFFICIAL_MAAS_BASE,
+  context,
+  output,
+  tag,
+  rate,
+  free,
+  image = false,
+  reasoning = true,
+  efforts = [],
+}) {
   const publicId = publicModelIdOf(id)
   const upstreamId = apiId ? stripOfficeAceModelPrefix(apiId) : apiModelIdOf(publicId)
   const { limit, tag: finalTag } = modelLimits({ context, output, tag })
+  const vision = image === true
+  const thinking = reasoning !== false
+  const levels = reasoningLevelsOf(efforts)
+  const variants = variantsOfEfforts(levels)
   const entry = {
     id: publicId,
     name: ensureNameIncludesId(name ?? publicId, publicId),
@@ -69,19 +109,25 @@ export function modelEntry({ id, apiId, name, baseUrl = OFFICIAL_MAAS_BASE, cont
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    tool_call: true,
+    toolcall: true,
+    attachment: vision,
+    reasoning: thinking,
+    modalities: { input: vision ? ["text", "image"] : ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
       // 实测上游支持推理链
-      reasoning: true,
-      attachment: false,
+      reasoning: thinking,
+      attachment: vision,
       toolcall: true,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      efforts: levels,
+      input: { text: true, image: vision, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
     release_date: "",
-    variants: {},
   }
+  if (variants) entry.variants = variants
   if (limit) entry.limit = limit
   if (finalTag) entry.tag = finalTag
   if (Number.isFinite(Number(rate)) && Number(rate) > 0) entry.rate = Number(rate)
@@ -110,6 +156,9 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
       name: PUBLIC_MODEL_IDS[rawId]?.name ?? def.name,
       baseUrl,
       context: def.context,
+      image: def.image === true,
+      reasoning: def.reasoning !== false,
+      efforts: def.efforts ?? [],
     })
     out[entry.id] = entry
   }
@@ -212,6 +261,7 @@ export function liveModels(rows, baseUrl, rates) {
       fieldValueOf(nestedLimit, "output", "Output"),
     )
     const rawTag = fieldValueOf(row, "tag", "Tag")
+    const caps = officeAceModelCapabilitiesOf(id)
     const entry = modelEntry({
       id: publicId,
       apiId: id,
@@ -221,6 +271,9 @@ export function liveModels(rows, baseUrl, rates) {
       output,
       tag: typeof rawTag === "string" ? rawTag : undefined,
       rate,
+      image: caps.image,
+      reasoning: caps.reasoning,
+      efforts: caps.efforts,
     })
     out[entry.id] = entry
   }
