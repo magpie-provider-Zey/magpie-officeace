@@ -104,15 +104,21 @@ test("combineTags：合并多份已有 tag，去掉上下文 K/M 标记并去重
 
 // ---- OfficeAce 模型表 ------------------------------------------------------
 
-test("OfficeAce 静态表：只列 7 个已知可计费模型，不写猜测的 limit/输出", () => {
+test("OfficeAce 静态表：只列 7 个已知可计费模型，上下文归一且不猜输出", () => {
   const models = staticModels(BASE)
   assert.equal(Object.keys(models).length, 7)
   for (const [id, entry] of Object.entries(models)) {
     assert.equal(entry.id, id)
     assert.ok(idKey(entry.name).includes(idKey(id)), `${id} 的显示名缺公开 id：${entry.name}`)
-    assert.equal(entry.limit, undefined, `${id} 不应凭猜测写 limit`)
-    assert.equal(entry.tag, undefined)
+    assert.ok(entry.limit?.context > 0, `${id} 应有上下文`)
+    assert.equal(entry.limit?.output, undefined, `${id} 不应猜输出上限`)
   }
+  assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
+  assert.equal(models["deepseek-v4.1-flash"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
+  assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
+  assert.equal(models["glm-5.3-flash"].tag, undefined, ">=1M 不写上下文 tag")
+  assert.equal(models["glm-5.1"].limit.context, 202_752)
+  assert.equal(models["glm-5.1"].tag, "203K")
 })
 
 test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真实 context 归一/加 tag", () => {
@@ -138,14 +144,30 @@ test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真�
   assert.deepEqual(Object.keys(models).sort(), ["big-context", "glm-5.3", "kimi-k3", "pangu-2.0-pro"])
   assert.equal(models["glm-5.3"].rate, 0.18)
   assert.equal(models["glm-5.3"].name, "GLM-5.3")
-  assert.equal(models["glm-5.3"].limit, undefined)
+  assert.equal(models["glm-5.3"].limit.context, 1_000_000, "已知模型缺目录上下文时用公开规格并归一")
+  assert.equal(models["glm-5.3"].limit.output, undefined)
+  assert.equal(models["glm-5.3"].tag, undefined)
   assert.equal(models["kimi-k3"].rate, 1)
+  assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000，前端不出现 1.0M")
+  assert.equal(models["kimi-k3"].tag, undefined)
   assert.equal(models["pangu-2.0-pro"].name, "Pangu 2.0 Pro")
   assert.equal(models["pangu-2.0-pro"].limit.context, 202_752)
   assert.equal(models["pangu-2.0-pro"].tag, "203K")
   assert.equal(models["big-context"].limit.context, 1_000_000)
   assert.equal(models["big-context"].limit.output, 64_000)
   assert.equal(models["big-context"].tag, undefined)
+  // 未知模型没有上下文来源：不写 limit，也不写 tag
+  const unknown = liveModels([{ id: "unknown-model", name: "Unknown" }], BASE, null)
+  assert.equal(unknown["unknown-model"].limit, undefined)
+  assert.equal(unknown["unknown-model"].tag, undefined)
+  // 已知模型目录带真实上下文时以目录为准，再归一
+  const withCatalogContext = liveModels(
+    [{ id: "glm-5.1", name: "GLM-5.1", context_length: 131_072 }],
+    BASE,
+    null,
+  )
+  assert.equal(withCatalogContext["glm-5.1"].limit.context, 131_072)
+  assert.equal(withCatalogContext["glm-5.1"].tag, "131K")
 })
 
 test("modelEntry：没有真实上下文时不写 limit.context，也不写默认 1M/128K", () => {

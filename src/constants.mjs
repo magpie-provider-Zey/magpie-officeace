@@ -103,17 +103,20 @@ export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
 /**
  * 未登录时的兜底模型表：只列计费清单里已知真实可用的 7 个 id（2026-10-26 实测）。
  *
- * ⚠ 上游目录只有 id/name，没有上下文与输出元数据，所以这里不写 limit，
- *   也不猜 1M/128K；登录后以账号自己的计费清单与目录为准。
+ * 上下文取公开模型规格（与 magpie 模型库同源），由 `src/model-limits.mjs` 统一归一：
+ *   - >= 1,000,000 写 1,000,000（前端显示 1M，不出现 1.0M）；
+ *   - < 1,000,000 保留真实值并生成 K tag（`glm-5.1` 202,752 → `203K`）。
+ * 上游目录若返回真实 `context_length` / `max_input_tokens`，以目录为准；未知模型不写 limit/tag。
+ * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
  */
 export const FALLBACK_MODELS = {
-  "glm-5.3-flash": { name: "GLM-5.3 Flash" },
-  "deepseek-v4.1-flash": { name: "DeepSeek-V4.1-Flash" },
-  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731" },
-  "glm-5.1": { name: "GLM-5.1" },
-  "glm-5.2": { name: "GLM-5.2" },
-  "glm-5.3": { name: "GLM-5.3" },
-  "kimi-k3": { name: "Kimi-K3" },
+  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000 },
+  "deepseek-v4.1-flash": { name: "DeepSeek-V4.1-Flash", context: 1_048_576 },
+  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000 },
+  "glm-5.1": { name: "GLM-5.1", context: 202_752 },
+  "glm-5.2": { name: "GLM-5.2", context: 1_000_000 },
+  "glm-5.3": { name: "GLM-5.3", context: 1_000_000 },
+  "kimi-k3": { name: "Kimi-K3", context: 1_048_576 },
 }
 
 /**

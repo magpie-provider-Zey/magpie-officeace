@@ -71,6 +71,7 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
       id,
       name: officeAceDisplayName(id, def.name),
       baseUrl,
+      context: def.context,
     })
   }
   return out
@@ -114,8 +115,9 @@ function positiveNumber(...values) {
 /**
  * 把服务端拉回的目录转成 magpie 的形状。
  *
- * 上游目录只有 id/name；若账号目录额外带了真实 context_length /
- * max_input_tokens / max_tokens，就按真实值写 limit 与 tag；没有就不写。
+ * 上游目录通常只有 id/name；若账号目录额外带了真实 context_length /
+ * max_input_tokens / max_tokens，就以目录为准；否则用 FALLBACK_MODELS 里已知模型
+ * 的公开上下文规格补全，再由 modelLimits 归一。未知模型不写 limit 与 tag。
  * 显式禁用/隐藏/不可用的条目永不列出（布尔字段大小写与字符串布尔都兼容）。
  */
 export function liveModels(rows, baseUrl, rates) {
@@ -153,13 +155,14 @@ export function liveModels(rows, baseUrl, rates) {
       row?.cost_coefficient ??
       row?.costCoefficient
     const nestedLimit = fieldValueOf(row, "limit")
-    const context = positiveNumber(
-      fieldValueOf(row, "context_length", "Context_Length"),
-      fieldValueOf(row, "max_input_tokens", "Max_Input_Tokens"),
-      fieldValueOf(row, "max_context_length", "Max_Context_Length"),
-      fieldValueOf(row, "context", "Context"),
-      fieldValueOf(nestedLimit, "context", "Context"),
-    )
+    const context =
+      positiveNumber(
+        fieldValueOf(row, "context_length", "Context_Length"),
+        fieldValueOf(row, "max_input_tokens", "Max_Input_Tokens"),
+        fieldValueOf(row, "max_context_length", "Max_Context_Length"),
+        fieldValueOf(row, "context", "Context"),
+        fieldValueOf(nestedLimit, "context", "Context"),
+      ) ?? positiveNumber(known?.context)
     const output = positiveNumber(
       fieldValueOf(row, "max_tokens", "Max_Tokens"),
       fieldValueOf(row, "max_output_tokens", "Max_Output_Tokens"),

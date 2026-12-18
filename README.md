@@ -46,7 +46,7 @@
 - 续期：STS 凭据到期前 10 分钟自动续期，并发续期合并；`persistCredential` 按宿主契约 `{ path: { id }, body }` 写回。
 - 转发：`officeace/<id>` 还原成厂商 id，`Authorization` 由 `Bearer` 改写为 `Basic base64(appKey:appSecret)`，上游本身就是 OpenAI 协议。
 - 模型目录：平台注册表 → 计费清单 → 交集并剔除已知必 404 的占位 id；倍率写进 `model.rate`（不再拼进显示名）。倍率缓存按账号身份分区，A 账号的清单与失败旧表不会被 B 账号复用。无倍率表或零交集时回退当前账号原目录（仍剔除已知不可用），保持非空，不退回未经验证的静态表。
-- 上下文与 tag：上游目录有真实 `context_length` / `max_input_tokens` / `max_tokens` 时才写 `limit` 与 tag；当前目录只有 id/name，因此不写猜测的 1M / 128K。真实值 >= 1,000,000 归一为 1,000,000，< 1,000,000 保留真实值并带 K tag。
+- 上下文与 tag：7 个已知模型的公开上下文规格写在 `FALLBACK_MODELS`（`glm-5.1` 202,752；`deepseek-v4.1-flash` / `kimi-k3` 1,048,576；其余 1,000,000）；上游目录若返回真实 `context_length` / `max_input_tokens` / `max_tokens` 则以目录为准。统一经 `src/model-limits.mjs` 归一：>= 1,000,000 写 `1,000,000`（前端显示 `1M`，不出现 `1.0M`），< 1,000,000 保留真实值并带 K tag（`glm-5.1` → `203K`）；未知模型不写 limit/tag。上游目录不返回输出上限，不写 `output`，不猜 128K。
 - 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id，流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
 - 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（上限 30 分钟）；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。
 - 未接入 MaaS：凭据缺 `modelAppKey` 时卡片 plan 显示「未接入 MaaS」，不误报登录失效；`usage()` / `loader()` / `models()` 会在缓存期内自动补拉 `model_info`，补到即可用模型。
@@ -75,17 +75,17 @@
 
 | 模型 | 上下文 / 输出 | 倍率 |
 |---|---|---|
-| `glm-5.3-flash` | 上游未提供（不写 limit） | x0.08 |
-| `deepseek-v4.1-flash` | 上游未提供（不写 limit） | x0.18 |
-| `deepseek-v4-flash-0731` | 上游未提供（不写 limit） | x0.27 |
-| `glm-5.1` | 上游未提供（不写 limit） | x0.67 |
-| `glm-5.2` | 上游未提供（不写 limit） | x0.70 |
-| `glm-5.3` | 上游未提供（不写 limit） | x0.79 |
-| `kimi-k3` | 上游未提供（不写 limit） | x2.38 |
+| `glm-5.3-flash` | 1,000,000 / 上游未提供 | x0.08 |
+| `deepseek-v4.1-flash` | 1,000,000（源 1,048,576 归一） / 上游未提供 | x0.18 |
+| `deepseek-v4-flash-0731` | 1,000,000 / 上游未提供 | x0.27 |
+| `glm-5.1` | 202,752（`203K`） / 上游未提供 | x0.67 |
+| `glm-5.2` | 1,000,000 / 上游未提供 | x0.70 |
+| `glm-5.3` | 1,000,000 / 上游未提供 | x0.79 |
+| `kimi-k3` | 1,000,000（源 1,048,576 归一） / 上游未提供 | x2.38 |
 
-- 上游目录只有 id/name，不带 `context_length` / `max_input_tokens` / `max_tokens`，所以不写猜测的 1M / 128K；若账号目录带了真实字段，则按「>=1M 归一为 1,000,000、<1M 保留并带 K tag」输出。
+- 上下文来源：`FALLBACK_MODELS` 的公开规格与 magpie 模型库同源；账号目录若带真实 `context_length` / `max_input_tokens` / `max_tokens`，以目录为准。上游目录不返回输出上限，不写 `output`。
 - 支持工具调用与推理链，不支持图片输入；倍率写入 `model.rate`，不再拼进显示名。
-- 未登录时静态声明 7 个已知可计费模型，不写猜测的 limit；登录后按账号计费清单与目录交集过滤，无倍率或零交集时回退当前账号原目录（剔除已知不可用）并保证非空。
+- 未登录时静态声明 7 个已知可计费模型（带上述上下文归一）；登录后按账号计费清单与目录交集过滤，无倍率或零交集时回退当前账号原目录（剔除已知不可用）并保证非空；目录条目缺上下文时已知模型用公开规格补全，未知模型不写 limit/tag。
 - 平台注册表里含测试版与未开通计费的 id；`deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-bnt`、`deepseek-v4-pro` 实测必 404，任何情况下都不列出。跨账号倍率缓存已按账号身份分区。
 
 ## 登录与续期
@@ -174,7 +174,7 @@ tests/*.test.mjs             离线 mock 测试（26 个文件，426 项）
 
 - SSE 超时、429 冷却阈值与 `Retry-After` 解析只在假 fetch / 假时钟下验证，未对真实上游压测；流式输出后不会透明重试（由调用方 / 宿主决定）。
 - 回显改写与 SSE 逐事件处理只在假 fetch / 假流下验证；真实上游的 raw id 变体与宿主 served 判定未做真机会话回归。
-- OfficeAce 上游目录当前只有 id/name，未提供真实上下文与输出上限；插件如实不写 `limit`，需等上游目录带 `context_length` / `max_tokens` 后再验证。
+- OfficeAce 上游目录不返回上下文与输出上限；插件用公开规格补全 7 个已知模型的上下文并归一，目录真实值优先；输出上限不写。上游若上架新模型且未带上下文，新模型不显示上下文，等目录带真实值。
 - 临时 AK/SK / `security_token` 续期与 IAM 手机号读取沿用原实现，未改协议，也未做真机续期回归。
 - OfficeAce 与 CodeArts 共用一套华为云凭据来源；OfficeAce 的 `model_info` 后台补拉按账号缓存 6 小时。
 - 「未接入 MaaS」时开通预置服务只能在华为云控制台手动完成，插件只做「检测 + 把你送到对的地方」；控制台是浏览器 Cookie 会话，不能用 OAuth 凭据换。

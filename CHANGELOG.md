@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.3.9-local.20261218-r4 — 2026-12-18 OfficeAce 上下文归一
+
+- OfficeAce `FALLBACK_MODELS` 补 7 个已知模型公开上下文：`glm-5.1` 202,752（→ `203K` tag），`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，其余 1,000,000；`liveModels` 在目录缺上下文时用已知规格补全，目录真实值优先；未知模型仍不写 limit/tag。
+- 经 `model-limits` 统一归一：>=1,000,000 写 1,000,000（前端显示 `1M`，不再出现 `1.0M`），<1,000,000 保留真实值并带 K tag；不猜输出上限。
+- `tests/model-rules.test.mjs` 与 `scripts/doctor.mjs` 同步断言：426 项测试、doctor 61 项通过。
+- 注：magpie 设置里 `officeace/deepseek-v4-flash-0731` 的显示名覆盖不含公开 id，前端会追加 raw id 后缀；已用 `magpie model name ... --reset` 还原为插件自带名称。
+
 ## 0.3.9 — 2026-12-17 仓库文档整理
 
 不改插件代码与测试语义，只按私人仓库模板统一文档与元数据：

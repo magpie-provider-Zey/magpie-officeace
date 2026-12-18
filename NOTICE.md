@@ -1,6 +1,8 @@
 # NOTICE
 
-本仓库基于 **MYCF711/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理与第三轮本地加固：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；私人仓库，请勿外传或公开分发。
+## Local maintenance notice
+
+本仓库基于 **MYCF711/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理、第三轮本地加固与 OfficeAce 上下文归一：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；私人仓库，请勿外传或公开分发。
 
 ## 上游与本地修改
 
@@ -9,6 +11,7 @@
 - `src/redact.mjs`：新增（Bearer / Basic / JWT / SDK-HMAC 签名串 / 华为云 AK、SK、`security_token`、`refresh_token`、`modelAppKey` / DPoP 私钥 / 手机号脱敏），应用到错误文案、上游正文摘要、登录失败原因、日志与响应头。
 - `src/codearts/index.mjs`：模型回声规则（仅改写已知 / 等价回声）、SSE 逐行规范化与 `[DONE]` 停读、`reasoning_content` / `reasoning` 双写、首包 60 秒与空闲 120 秒超时、429 `Retry-After` 解析与账号冷却、402 / 403 / 404 / 5xx / Timeout / Abort 中文 hint、captcha 如实上报不代解、模型目录 TTL 5 分钟 + single-flight + last-good 缓存、自动邀请默认关闭。
 - `src/redact.mjs` / `src/chat.mjs` / `src/api.mjs` / `src/login.mjs` / `index.mjs`：OfficeAce 错误脱敏、chat 429 冷却、自动更新默认关闭、自动领取个人体验版默认关闭。
+- `src/constants.mjs` / `src/models.mjs` / `src/model-limits.mjs`：OfficeAce 7 个已知模型公开上下文规格与统一归一（>=1M 写 1,000,000，<1M 带 K tag，未知不猜）。
 - `src/auto-maintenance.mjs`：默认 `disabled`，仅 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1` 时排期。
 - `scripts/doctor.mjs`、`scripts/probe-live.mjs`、`scripts/check-ua.mjs`：只读离线自检、经 3426 的只读探活（拒绝直连 3425）与出站 UA 静态检查。
 - `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` 四个测试文件，共 401 项离线测试。

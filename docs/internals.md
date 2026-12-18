@@ -186,10 +186,12 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 ### 能力字段：只写有真实来源的值
 
-上游目录**只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
-所以 OfficeAce 不再用 `context: 1M` / `output: 128K` 这种猜测值兜底：
-`src/model-limits.mjs` 只在目录条目带真实 `context_length` / `max_input_tokens` /
-`max_tokens` 时才写 `limit`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` /
+上游目录**通常只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
+OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
+（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，
+其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
+`src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
+未知模型不写 limit/tag；输出上限不写，不猜 128K。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` /
 `reasoning: true` 写。
 
 上下文与 tag 规则（与 magpie 前端 `app.js` 对齐）：
