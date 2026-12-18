@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 0.3.9-local.20261218-r6 — 2026-12-18 OfficeAce DeepSeek-V4.1-Flash 版本对齐（公开 id + 映射 + 回显）
+
+- 红线五件套：`deepseek-v4.1-flash` 对齐为公开 id `deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；旧 id `deepseek-v4.1-flash` 继续作请求别名；`staticModels` / `liveModels` / `fetchCatalogDetailed` / loader 拦截 / 回显全链路支持公开 id 与 raw id 解耦（`PUBLIC_MODEL_IDS` / `API_MODEL_IDS`、`publicModelIdOf` / `apiModelIdOf`）。
+- 转发与回显：请求体里的公开 id、旧别名、`officeace/` 前缀值都在转发前映射回 raw id；2xx JSON / SSE 的 `model` 归一为请求的公开 id（旧别名请求也回显 `officeace/deepseek-v4.1-flash-1017`）；上游 raw `deepseek-v4.1-flash-1017` 仍按 `UNAVAILABLE_IDS` 排除，不影响公开 id 同名条目。
+- 显示名：`DeepSeek V4.1 Flash 1017`（无厂商前缀，含公开 id 字母数字）；rate 仍按 raw id 从计费清单读取。
+- 测试与文档：`tests/model-rules.test.mjs` 新增公开 id / api.id / 旧别名 / 回显映射测试；`scripts/doctor.mjs` 断言公开 id 与 `api.id`；README / docs/internals.md / NOTICE.md 同步；测试 428 pass / 0 fail。
+- 验收：`node --test` 428 pass / 0 fail，`node scripts/doctor.mjs` 62 pass / 0 fail（mock / 静态档）；3426 实测与 GUI 截图待重载后补。
+
+## 0.3.9-local.20261218-r5 — 2026-12-18 OfficeAce DeepSeek-V4.1-Flash 显示名日期版本
+
+- `src/constants.mjs`：`deepseek-v4.1-flash` 的静态显示名从 `DeepSeek-V4.1-Flash` 改为 `DeepSeek-V4.1-Flash-1017`；依据 2026-12-15 模型实验室指纹判定 `deepseek-v4.1-flash-1017`（概率 87.9%）。此前宿主 `settings.json` 的 `officeace/deepseek-v4.1-flash = DeepSeek V4.1 Flash 1017` 覆盖丢失。
+- `tests/model-rules.test.mjs`：断言 `deepseek-v4.1-flash` 静态显示名带日期版本 1017。
+- 宿主设置：用 `magpie model name 'officeace/deepseek-v4.1-flash' 'DeepSeek V4.1 Flash 1017'` 恢复 `settings.json → modelNames` 覆盖。
+- 同步安装目录并重切补丁；验证：仓库与安装目录 `node --test` 426 pass / 0 fail，doctor 61 pass / 0 fail。
+
 ## 0.3.9-local.20261218-r4 — 2026-12-18 OfficeAce 上下文归一
 
 - OfficeAce `FALLBACK_MODELS` 补 7 个已知模型公开上下文：`glm-5.1` 202,752（→ `203K` tag），`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，其余 1,000,000；`liveModels` 在目录缺上下文时用已知规格补全，目录真实值优先；未知模型仍不写 limit/tag。

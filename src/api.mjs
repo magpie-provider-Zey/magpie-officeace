@@ -29,7 +29,8 @@ import {
 
 import { basicAuthorization, signHuaweiRequest, signV11Request } from "./crypto.mjs"
 import { redactSummary } from "./redact.mjs"
-import { officeAceDisplayName } from "./models.mjs"
+import { officeAceDisplayName, publicModelIdOf } from "./models.mjs"
+import { PUBLIC_MODEL_IDS } from "./constants.mjs"
 import { fieldValueOf, isExplicitlyDisabledModel } from "./model-limits.mjs"
 
 // ── 倍率 ──────────────────────────────────────────────────────────
@@ -191,7 +192,8 @@ export async function fetchCatalogDetailed(cred) {
     if (row && typeof row === "object" && isExplicitlyDisabledModel(row)) continue
     const rawNameValue = fieldValueOf(row, "name")
     const rawName = typeof rawNameValue === "string" ? rawNameValue.trim() : ""
-    const baseName = officeAceDisplayName(id, rawName)
+    const publicId = publicModelIdOf(id)
+    const baseName = PUBLIC_MODEL_IDS[id]?.name ?? officeAceDisplayName(publicId, rawName)
     const rate =
       rates.get(id) ??
       positiveNumber(
@@ -218,6 +220,7 @@ export async function fetchCatalogDetailed(cred) {
     const rawTag = fieldValueOf(row, "tag")
     out.push({
       id,
+      ...(publicId !== id ? { publicId } : {}),
       name: baseName,
       ...(rate !== undefined ? { rate } : {}),
       ...(context !== undefined ? { context } : {}),

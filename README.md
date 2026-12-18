@@ -44,10 +44,10 @@
 - 登录：两条入口共用同一条华为云 OAuth（PKCE + DPoP）流程 —— 「华为云账号」先复用 OfficeAce 客户端登录态与已保存凭据，都不行才弹 OAuth；「添加其他华为云账号」每次开一次性隔离 Chromium profile，不碰日常浏览器，不回退旧账号会话。
 - 登录后可自动补 `model_info`（`POST {CLAW_BASE}/v1/claw/client-subscription`），把 `model_app_key` / `model_app_secret` 写回账号，不用打开客户端 UI。
 - 续期：STS 凭据到期前 10 分钟自动续期，并发续期合并；`persistCredential` 按宿主契约 `{ path: { id }, body }` 写回。
-- 转发：`officeace/<id>` 还原成厂商 id，`Authorization` 由 `Bearer` 改写为 `Basic base64(appKey:appSecret)`，上游本身就是 OpenAI 协议。
+- 转发：公开 id（`officeace/deepseek-v4.1-flash-1017`）与旧 id（`officeace/deepseek-v4.1-flash`）在转发前映射回上游 raw id `deepseek-v4.1-flash`；`Authorization` 由 `Bearer` 改写为 `Basic base64(appKey:appSecret)`，上游本身就是 OpenAI 协议。
 - 模型目录：平台注册表 → 计费清单 → 交集并剔除已知必 404 的占位 id；倍率写进 `model.rate`（不再拼进显示名）。倍率缓存按账号身份分区，A 账号的清单与失败旧表不会被 B 账号复用。无倍率表或零交集时回退当前账号原目录（仍剔除已知不可用），保持非空，不退回未经验证的静态表。
 - 上下文与 tag：7 个已知模型的公开上下文规格写在 `FALLBACK_MODELS`（`glm-5.1` 202,752；`deepseek-v4.1-flash` / `kimi-k3` 1,048,576；其余 1,000,000）；上游目录若返回真实 `context_length` / `max_input_tokens` / `max_tokens` 则以目录为准。统一经 `src/model-limits.mjs` 归一：>= 1,000,000 写 `1,000,000`（前端显示 `1M`，不出现 `1.0M`），< 1,000,000 保留真实值并带 K tag（`glm-5.1` → `203K`）；未知模型不写 limit/tag。上游目录不返回输出上限，不写 `output`，不猜 128K。
-- 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id，流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
+- 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id（旧 id / raw id 归一到 `deepseek-v4.1-flash-1017`），流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
 - 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（上限 30 分钟）；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。
 - 未接入 MaaS：凭据缺 `modelAppKey` 时卡片 plan 显示「未接入 MaaS」，不误报登录失效；`usage()` / `loader()` / `models()` 会在缓存期内自动补拉 `model_info`，补到即可用模型。
 - 受控浏览器：打开 MaaS 控制台时用按账号复用的持久 profile + CDP 注入已保存的华为云 Cookie；拿不到浏览器时回退系统浏览器。
@@ -76,7 +76,7 @@
 | 模型 | 上下文 / 输出 | 倍率 |
 |---|---|---|
 | `glm-5.3-flash` | 1,000,000 / 上游未提供 | x0.08 |
-| `deepseek-v4.1-flash` | 1,000,000（源 1,048,576 归一） / 上游未提供 | x0.18 |
+| `deepseek-v4.1-flash-1017`（显示名 `DeepSeek V4.1 Flash 1017`，`api.id` `deepseek-v4.1-flash`） | 1,000,000（源 1,048,576 归一） / 上游未提供 | x0.18 |
 | `deepseek-v4-flash-0731` | 1,000,000 / 上游未提供 | x0.27 |
 | `glm-5.1` | 202,752（`203K`） / 上游未提供 | x0.67 |
 | `glm-5.2` | 1,000,000 / 上游未提供 | x0.70 |
@@ -84,9 +84,10 @@
 | `kimi-k3` | 1,000,000（源 1,048,576 归一） / 上游未提供 | x2.38 |
 
 - 上下文来源：`FALLBACK_MODELS` 的公开规格与 magpie 模型库同源；账号目录若带真实 `context_length` / `max_input_tokens` / `max_tokens`，以目录为准。上游目录不返回输出上限，不写 `output`。
+- 版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017` 带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；旧 id `deepseek-v4.1-flash` 继续作请求别名；转发前映射回 raw id；2xx JSON/SSE 的 `model` 归一到请求公开 id；显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀，不靠宿主 `modelNames` 覆盖。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。
 - 支持工具调用与推理链，不支持图片输入；倍率写入 `model.rate`，不再拼进显示名。
 - 未登录时静态声明 7 个已知可计费模型（带上述上下文归一）；登录后按账号计费清单与目录交集过滤，无倍率或零交集时回退当前账号原目录（剔除已知不可用）并保证非空；目录条目缺上下文时已知模型用公开规格补全，未知模型不写 limit/tag。
-- 平台注册表里含测试版与未开通计费的 id；`deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-bnt`、`deepseek-v4-pro` 实测必 404，任何情况下都不列出。跨账号倍率缓存已按账号身份分区。
+- 平台注册表里含测试版与未开通计费的 id；上游 raw id `deepseek-v4.1-flash-1017`、`deepseek-v4.1-flash-bnt`、`deepseek-v4-pro` 实测必 404，任何情况下都不列出（公开 id 同名 1017 只映射自 raw `deepseek-v4.1-flash`，不受影响）。跨账号倍率缓存已按账号身份分区。
 
 ## 登录与续期
 
@@ -132,7 +133,7 @@ magpie plugin login officeace
 仓库是私有的，本机 git 需要具备对应 GitHub 授权，例如先执行 `gh auth login`。
 
 ```bash
-node --test "tests/*.test.mjs"     # 全部离线测试，426 项通过
+node --test "tests/*.test.mjs"     # 全部离线测试，428 项通过
 node scripts/check-ua.mjs .        # 出站 UA 静态检查
 node scripts/doctor.mjs            # 只读离线自检（不联网、不打印凭据）
 npm run check                      # doctor + check-ua
@@ -167,7 +168,7 @@ scripts/doctor.mjs           只读离线自检（不联网、不打印凭据）
 scripts/probe-live.mjs       经 3426 的只读探活（禁止直连 3425）
 scripts/check-ua.mjs         出站 UA 静态检查
 docs/internals.md            协议事实、实测判据与技术附录
-tests/*.test.mjs             离线 mock 测试（26 个文件，426 项）
+tests/*.test.mjs             离线 mock 测试（26 个文件，428 项）
 ```
 
 ## 已知限制

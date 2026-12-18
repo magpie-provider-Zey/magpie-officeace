@@ -110,11 +110,15 @@ test("OfficeAce 静态表：只列 7 个已知可计费模型，上下文归一�
   for (const [id, entry] of Object.entries(models)) {
     assert.equal(entry.id, id)
     assert.ok(idKey(entry.name).includes(idKey(id)), `${id} 的显示名缺公开 id：${entry.name}`)
+    assert.ok(entry.api?.id, `${id} 缺 api.id`)
     assert.ok(entry.limit?.context > 0, `${id} 应有上下文`)
     assert.equal(entry.limit?.output, undefined, `${id} 不应猜输出上限`)
   }
   assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
-  assert.equal(models["deepseek-v4.1-flash"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
+  assert.equal(models["deepseek-v4.1-flash-1017"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
+  assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017", "显示名带日期版本 1017")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash", "api.id 保留上游 raw id")
+  assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 只作请求别名，不再作为公开条目")
   assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
   assert.equal(models["glm-5.3-flash"].tag, undefined, ">=1M 不写上下文 tag")
   assert.equal(models["glm-5.1"].limit.context, 202_752)
@@ -485,6 +489,50 @@ test("OfficeAce chatFetch：SSE 逐事件把 model 改写为请求公开 id，�
   assert.equal(events[1].choices[0].delta.content, "好")
   assert.equal(events[2].model, "officeace/glm-5.3", "choices 事件缺失 model 时也补请求公开 id")
   assert.deepEqual(events[2].usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 })
+})
+
+test("officeace 公开 id / api.id / 别名 / 回显映射", () => {
+  const models = liveModels(
+    [
+      { id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" },
+      { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
+    ],
+    BASE,
+    new Map([["deepseek-v4.1-flash", 0.18]]),
+  )
+  assert.deepEqual(Object.keys(models), ["deepseek-v4.1-flash-1017"], "raw deepseek-v4.1-flash 映射成公开 1017；raw 1017 仍剔除")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash")
+  assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
+  assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.18)
+  assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 不再作为条目")
+})
+
+test("OfficeAce chatFetch：公开 id 与旧别名都发上游 raw id，回显归一公开 id", async () => {
+  for (const [requested, expected] of [
+    ["officeace/deepseek-v4.1-flash-1017", "officeace/deepseek-v4.1-flash-1017"],
+    ["officeace/deepseek-v4.1-flash", "officeace/deepseek-v4.1-flash-1017"],
+    ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"],
+  ]) {
+    let sent = null
+    const handler = async (url, init) => {
+      sent = JSON.parse(String(init.body))
+      return new Response(
+        JSON.stringify({ id: "chatcmpl-1", model: "deepseek-v4.1-flash", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8", "content-length": "200" } },
+      )
+    }
+    const cred = credOf({ accountId: "echo-1017", maasBaseUrl: BASE })
+    const res = await withFetch(handler, () =>
+      chatFetch({
+        input: `${BASE}/v2/chat/completions`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: requested, messages: [] }) },
+        credential: cred,
+      }),
+    )
+    assert.equal(sent.model, "deepseek-v4.1-flash", `${requested} 转发前映射回上游 raw id`)
+    const body = await res.json()
+    assert.equal(body.model, expected, `${requested} 回显为公开 id`)
+  }
 })
 
 test("OfficeAce 请求体公开 id：stripPrefix 前捕获，模型回显使用原请求值", () => {

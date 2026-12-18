@@ -191,8 +191,12 @@ OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里
 （与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，
 其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
 `src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
-未知模型不写 limit/tag；输出上限不写，不猜 128K。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` /
-`reasoning: true` 写。
+未知模型不写 limit/tag；输出上限不写，不猜 128K。版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017`
+带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；
+旧 id `deepseek-v4.1-flash` 继续作请求别名；转发前映射回 raw id；2xx JSON/SSE 的 `model` 归一到请求公开 id；
+显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。映射表在
+`src/constants.mjs` 的 `PUBLIC_MODEL_IDS` / `API_MODEL_IDS`，函数在 `src/models.mjs` 的 `publicModelIdOf` /
+`apiModelIdOf`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` / `reasoning: true` 写。
 
 上下文与 tag 规则（与 magpie 前端 `app.js` 对齐）：
 
@@ -212,7 +216,7 @@ OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里
 
 | id | 注册表 | 计费清单 | chat 实测 |
 |---|---|---|---|
-| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`** |
+| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`**（上游 raw id） |
 | `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4-pro` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名）|
@@ -503,7 +507,7 @@ m quota
   日期别名如 `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）一律改写为请求的公开模型 id，
   不泄漏 raw id；只有上游/请求值缺失时返回 `null`。流式每个事件、折叠 JSON 与
   `completionFromChunks` 共用该规则；流式事件缺 `model` 时，带 `choices` 的事件也补请求 id。
-- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；成功 JSON 与 SSE（逐事件、
+- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射回上游 raw id；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 raw `deepseek-v4.1-flash` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
   跨 chunk、多行 data、CRLF）统一改写为公开 id，并删除旧的 `content-length` / `content-encoding`；
   错误响应保持原样。
 - `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`

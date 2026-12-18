@@ -47,7 +47,7 @@ import { accountIdentityOf, phoneField } from "./src/phone.mjs"
 import { beginLogin, refreshOnce } from "./src/login.mjs"
 import { checkin, fetchCatalogDetailed, fetchTokenRates, fetchUsage } from "./src/api.mjs"
 import { chatFetch, modelOfBody } from "./src/chat.mjs"
-import { staticModels, liveModels } from "./src/models.mjs"
+import { staticModels, liveModels, apiModelIdOf, publicModelIdOf } from "./src/models.mjs"
 import { checkMaasAccess, watchMaasAccess, probeMaasAccess, subscribeClientModelInfo } from "./src/maas.mjs"
 import { claimTrialPackage, readSubscription, trialSkuState } from "./src/api.mjs"
 import { readOfficeAceAccounts, pickOfficeAceCredential, officeAceAuthFile } from "./src/accounts.mjs"
@@ -796,7 +796,12 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
             const disabled = accountKey ? disabledModelsByAccount.get(accountKey) : undefined
             if (disabled?.size) {
               const requested = await officeAceRequestedModel(input, init)
-              if (requested && officeAceModelDisabled(disabled, requested)) {
+              if (
+                requested &&
+                (officeAceModelDisabled(disabled, requested) ||
+                  officeAceModelDisabled(disabled, apiModelIdOf(requested)) ||
+                  officeAceModelDisabled(disabled, publicModelIdOf(requested)))
+              ) {
                 const bare = requested.startsWith(`${PROVIDER}/`) ? requested.slice(PROVIDER.length + 1) : requested
                 return new Response(
                   JSON.stringify({

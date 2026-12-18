@@ -122,7 +122,8 @@ export async function runDoctor({
       add(officeNameOk, "OfficeAce 静态模型显示名包含公开 id 字母数字", "显示名会触发 raw id 暴露")
       add(officeModels["glm-5.1"]?.limit?.context === 202_752 && officeModels["glm-5.1"]?.tag === "203K", "OfficeAce <1M 保留真实 context 并带 K tag（203K）", JSON.stringify(officeModels["glm-5.1"]?.limit ?? {}))
       add(officeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && officeModels["glm-5.3-flash"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3-flash"] ?? {}))
-      add(officeModels["deepseek-v4.1-flash"]?.limit?.context === 1_000_000, "OfficeAce 1,048,576 归一为 1,000,000（前端显示 1M）", JSON.stringify(officeModels["deepseek-v4.1-flash"]?.limit ?? {}))
+      add(officeModels["deepseek-v4.1-flash-1017"]?.limit?.context === 1_000_000, "OfficeAce 1,048,576 归一为 1,000,000（前端显示 1M）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.limit ?? {}))
+      add(officeModels["deepseek-v4.1-flash-1017"]?.api?.id === "deepseek-v4.1-flash", "OfficeAce 公开 id 带日期，api.id 保留上游 raw id", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.api ?? {}))
       add(Object.values(officeModels).every((m) => m?.limit?.output === undefined), "OfficeAce 静态模型不猜输出上限", "上游无输出来源时不能猜 128K")
       const codeCfg = {}
       await codearts.config(codeCfg)

@@ -108,10 +108,26 @@ export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
  *   - < 1,000,000 保留真实值并生成 K tag（`glm-5.1` 202,752 → `203K`）。
  * 上游目录若返回真实 `context_length` / `max_input_tokens`，以目录为准；未知模型不写 limit/tag。
  * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
+ * 版本对齐（红线五件套）：
+ *   - 公开 id 带真实日期版本：`deepseek-v4.1-flash` → `deepseek-v4.1-flash-1017`
+ *     （2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；
+ *   - `api.id` 保留上游 raw id `deepseek-v4.1-flash`；
+ *   - 旧公开 id `deepseek-v4.1-flash` 继续作请求别名；
+ *   - 转发前映射回 raw id，2xx JSON/SSE 的 `model` 归一到请求公开 id；
+ *   - 显示名不带厂商前缀：`DeepSeek V4.1 Flash 1017`。
+ * 上游 raw `deepseek-v4.1-flash-1017` 是另一个 404 占位 id（见 UNAVAILABLE_IDS），
+ * 只按 upstream id 排除，不影响公开 id 同名条目。
  */
+export const PUBLIC_MODEL_IDS = Object.freeze({
+  "deepseek-v4.1-flash": Object.freeze({ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }),
+})
+export const API_MODEL_IDS = Object.freeze({
+  "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+})
+
 export const FALLBACK_MODELS = {
   "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000 },
-  "deepseek-v4.1-flash": { name: "DeepSeek-V4.1-Flash", context: 1_048_576 },
+  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576 },
   "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000 },
   "glm-5.1": { name: "GLM-5.1", context: 202_752 },
   "glm-5.2": { name: "GLM-5.2", context: 1_000_000 },

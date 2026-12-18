@@ -31,11 +31,21 @@ import {
   isBasicCredentialRejection,
 } from "./credential.mjs"
 import { basicAuthorization } from "./crypto.mjs"
+import { apiModelIdOf, publicModelIdOf } from "./models.mjs"
 import { redactSummary, redactText } from "./redact.mjs"
 import { createHash } from "node:crypto"
 
 /** provider id 前缀 */
 const PREFIX = "officeace/"
+
+/** 回显目标：请求公开 id；旧别名与 raw id 都归一到公开 id，并保留请求的前缀形态。 */
+export function echoModelTargetOf(requestedModel) {
+  if (typeof requestedModel !== "string" || requestedModel.length === 0) return ""
+  const raw = requestedModel.startsWith(PREFIX) ? requestedModel.slice(PREFIX.length) : requestedModel
+  const publicId = publicModelIdOf(raw)
+  if (!publicId) return ""
+  return requestedModel.startsWith(PREFIX) ? `${PREFIX}${publicId}` : publicId
+}
 
 // ---- 429 Retry-After、冷却与中文 hint --------------------------------------
 
@@ -86,15 +96,20 @@ function officeAceHintOf(status, text = "") {
 }
 
 /**
- * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id。
+ * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id，并把公开 id / 旧别名
+ * 映射回上游 raw id（见 src/constants.mjs 的 PUBLIC_MODEL_IDS / API_MODEL_IDS）。
  */
 export function stripPrefix(body) {
   if (typeof body !== "string" || body.length === 0) return body
   try {
     const parsed = JSON.parse(body)
-    if (typeof parsed?.model === "string" && parsed.model.startsWith(PREFIX)) {
-      parsed.model = parsed.model.slice(PREFIX.length)
-      return JSON.stringify(parsed)
+    if (typeof parsed?.model === "string" && parsed.model.length > 0) {
+      const raw = parsed.model.startsWith(PREFIX) ? parsed.model.slice(PREFIX.length) : parsed.model
+      const upstream = apiModelIdOf(raw)
+      if (upstream && upstream !== parsed.model) {
+        parsed.model = upstream
+        return JSON.stringify(parsed)
+      }
     }
   } catch {
     // 不是 JSON 就原样透传
@@ -485,14 +500,15 @@ async function rewriteAmbiguousResponse(response, requestedModel) {
  * 避免上游 raw id 泄漏与宿主误判换模型。错误响应保持原样。
  */
 export async function rewriteEchoResponse(response, requestedModel) {
-  if (!response || !response.ok || !requestedModel || response.status === 204 || response.status === 205) return response
+  const targetModel = echoModelTargetOf(requestedModel)
+  if (!response || !response.ok || !targetModel || response.status === 204 || response.status === 205) return response
   const rawType = response.headers.get("content-type") || ""
   const type = rawType.trim().toLowerCase()
   const headers = new Headers(response.headers)
   if (type.includes("text/event-stream") && response.body) {
     headers.delete("content-length")
     headers.delete("content-encoding")
-    return new Response(rewriteSseModel(response.body, requestedModel), {
+    return new Response(rewriteSseModel(response.body, targetModel), {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -506,7 +522,7 @@ export async function rewriteEchoResponse(response, requestedModel) {
       if (isAbortOrTimeoutError(error)) throw error
       return readFailureResponse(error)
     }
-    const rewritten = rewriteJsonModel(text, requestedModel)
+    const rewritten = rewriteJsonModel(text, targetModel)
     headers.delete("content-length")
     headers.delete("content-encoding")
     return new Response(rewritten.text, { status: response.status, statusText: response.statusText, headers })
@@ -514,7 +530,7 @@ export async function rewriteEchoResponse(response, requestedModel) {
   // Missing content-type (or text/plain): sniff the actual body so an SSE/JSON
   // answer still has its model normalised while plain text stays untouched.
   if ((!type || type.startsWith("text/plain")) && response.body) {
-    return rewriteAmbiguousResponse(response, requestedModel)
+    return rewriteAmbiguousResponse(response, targetModel)
   }
   return response
 }

@@ -11,24 +11,60 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 
-import { FALLBACK_MODELS, OFFICIAL_MAAS_BASE } from "./constants.mjs"
+import { API_MODEL_IDS, FALLBACK_MODELS, OFFICIAL_MAAS_BASE, PUBLIC_MODEL_IDS } from "./constants.mjs"
 import { ensureNameIncludesId, fieldValueOf, isExplicitlyDisabledModel, modelLimits } from "./model-limits.mjs"
 
 /** npm 包 → 决定 API 形状 */
 export const NPM = "@ai-sdk/openai-compatible"
+
+/** 去掉 `officeace/` 前缀与首尾空白；空值返回空串。 */
+export function stripOfficeAceModelPrefix(value) {
+  const raw = String(value ?? "").trim()
+  return raw.startsWith("officeace/") ? raw.slice("officeace/".length) : raw
+}
+
+/** 上游 raw id（或公开 id、旧别名）→ 公开模型 id；未知 id 原样返回。 */
+export function publicModelIdOf(value) {
+  const raw = stripOfficeAceModelPrefix(value)
+  if (!raw) return ""
+  const lower = raw.toLowerCase()
+  for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
+    if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return info.id
+  }
+  return raw
+}
+
+/** 公开 id / 旧别名 / 带前缀值 → 发往上游的 raw id；未知 id 原样返回。 */
+export function apiModelIdOf(value) {
+  const raw = stripOfficeAceModelPrefix(value)
+  if (!raw) return ""
+  if (API_MODEL_IDS[raw]) return API_MODEL_IDS[raw]
+  const lower = raw.toLowerCase()
+  for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
+    if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return rawId
+  }
+  for (const [publicId, rawId] of Object.entries(API_MODEL_IDS)) {
+    if (lower === publicId.toLowerCase()) return rawId
+  }
+  return raw
+}
 
 /**
  * 构造一个 magpie model 条目。
  *
  * 契约要求：id / name / api:{id,url,npm} / capabilities / cost；
  * limit 与 tag 只在有真实值时才写（上下文没有来源就不猜 1M，输出同理）。
+ * `id` 是公开模型 id，`apiId` 是上游 raw id；公开 id 与 raw id 解耦，
+ * 显示名始终按公开 id 校验字母数字。
  */
-export function modelEntry({ id, name, baseUrl = OFFICIAL_MAAS_BASE, context, output, tag, rate, free }) {
+export function modelEntry({ id, apiId, name, baseUrl = OFFICIAL_MAAS_BASE, context, output, tag, rate, free }) {
+  const publicId = publicModelIdOf(id)
+  const upstreamId = apiId ? stripOfficeAceModelPrefix(apiId) : apiModelIdOf(publicId)
   const { limit, tag: finalTag } = modelLimits({ context, output, tag })
   const entry = {
-    id,
-    name: ensureNameIncludesId(name ?? id, id),
-    api: { id, url: `${baseUrl}/v2`, npm: NPM },
+    id: publicId,
+    name: ensureNameIncludesId(name ?? publicId, publicId),
+    api: { id: upstreamId, url: `${baseUrl}/v2`, npm: NPM },
     status: "active",
     headers: {},
     options: {},
@@ -66,13 +102,16 @@ export function officeAceDisplayName(id, rawName) {
 /** 未登录时的静态表（config 钩子用）*/
 export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
   const out = {}
-  for (const [id, def] of Object.entries(FALLBACK_MODELS)) {
-    out[id] = modelEntry({
-      id,
-      name: officeAceDisplayName(id, def.name),
+  for (const [rawId, def] of Object.entries(FALLBACK_MODELS)) {
+    const publicId = publicModelIdOf(rawId)
+    const entry = modelEntry({
+      id: publicId,
+      apiId: rawId,
+      name: PUBLIC_MODEL_IDS[rawId]?.name ?? def.name,
       baseUrl,
       context: def.context,
     })
+    out[entry.id] = entry
   }
   return out
 }
@@ -144,10 +183,13 @@ export function liveModels(rows, baseUrl, rates) {
     if (UNAVAILABLE_IDS.has(id)) continue
     if (rates && rates.size > 0 && !rates.has(id)) continue
 
+    const publicId = publicModelIdOf(id)
+    if (out[publicId]) continue
     const rawNameValue = fieldValueOf(row, "name")
     const rawName = typeof rawNameValue === "string" && rawNameValue.length > 0 ? rawNameValue : id
-    const name = officeAceDisplayName(id, rawName)
-    const known = FALLBACK_MODELS[id]
+    const mapped = PUBLIC_MODEL_IDS[id]
+    const name = mapped ? mapped.name : officeAceDisplayName(publicId, rawName)
+    const known = FALLBACK_MODELS[id] ?? FALLBACK_MODELS[publicId]
     const rate =
       rates?.get?.(id) ??
       fieldValueOf(row, "rate", "cost_coefficient", "costCoefficient") ??
@@ -170,15 +212,17 @@ export function liveModels(rows, baseUrl, rates) {
       fieldValueOf(nestedLimit, "output", "Output"),
     )
     const rawTag = fieldValueOf(row, "tag", "Tag")
-    out[id] = modelEntry({
-      id,
-      name: name || known?.name || id,
+    const entry = modelEntry({
+      id: publicId,
+      apiId: id,
+      name: name || known?.name || publicId,
       baseUrl,
       context,
       output,
       tag: typeof rawTag === "string" ? rawTag : undefined,
       rate,
     })
+    out[entry.id] = entry
   }
   return out
 }
