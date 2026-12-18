@@ -14,7 +14,7 @@
 - `src/constants.mjs` / `src/models.mjs` / `src/model-limits.mjs`：OfficeAce 7 个已知模型公开上下文规格与统一归一（>=1M 写 1,000,000，<1M 带 K tag，未知不猜）。
 - `src/auto-maintenance.mjs`：默认 `disabled`，仅 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1` 时排期。
 - `scripts/doctor.mjs`、`scripts/probe-live.mjs`、`scripts/check-ua.mjs`：只读离线自检、经 3426 的只读探活（拒绝直连 3425）与出站 UA 静态检查。
-- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` 四个测试文件，共 401 项离线测试。
+- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` 四个测试文件，共 426 项离线测试。
 - `README.md`、`NOTICE.md`、`CHANGELOG.md`、`docs/internals.md`、`package.json` 元数据、`assets/`、`.github/`、`.gitattributes`、`.gitignore`：仓库文档与元数据整理为本组织仓库风格；不改插件协议与测试语义。
 
 原型与设计参考：本地 `magpie-marvis` 与 `magpie-bohr` 的实现模式。第三轮本地加固未引入新的第三方代码。
