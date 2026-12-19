@@ -50,7 +50,7 @@
 - 上下文与 tag：7 个已知模型的公开上下文规格写在 `FALLBACK_MODELS`（`glm-5.1` 202,752；`deepseek-v4.1-flash` / `kimi-k3` 1,048,576；其余 1,000,000）；上游目录若返回真实 `context_length` / `max_input_tokens` / `max_tokens` 则以目录为准。统一经 `src/model-limits.mjs` 归一：>= 1,000,000 写 `1,000,000`（前端显示 `1M`，不出现 `1.0M`），< 1,000,000 保留真实值并带 K tag（`glm-5.1` → `203K`）；未知模型不写 limit/tag。上游目录不返回输出上限，不写 `output`，不猜 128K。
 - 输入与思考档：模型条目同时写顶层 `attachment` / `reasoning` / `modalities` 与 `capabilities.{reasoning,attachment,input,efforts}`；有真实档位的模型生成 `variants`（键落在宿主词表内）。官方规格与逐模型差异见下方「模型目录」。
 - 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id（旧 id / raw id 归一到 `deepseek-v4.1-flash-1017`），流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
-- 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（上限 30 分钟）；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。`APIG.1009`（模型密钥被拒，与登录无关）不触发续期，响应带 `x-magpie-sign-in: kept`，不会被宿主误标成登录失效。
+- 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（无 `Retry-After` 默认 60 秒；10 分钟内连续 429 冷却翻倍，上限 30 分钟；冷却期内直接返回 429，且并发的成功响应不会清掉已写入的冷却）。提示里写明等待秒数，并建议先切换到其他模型；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。`APIG.1009`（模型密钥被拒，与登录无关）不触发续期，响应带 `x-magpie-sign-in: kept`，不会被宿主误标成登录失效。
 - 未接入 MaaS：凭据缺 `modelAppKey` 时卡片 plan 显示「未接入 MaaS」，不误报登录失效；`usage()` / `loader()` / `models()` 会在缓存期内自动补拉 `model_info`，补到即可用模型。
 - 受控浏览器：打开 MaaS 控制台时用按账号复用的持久 profile + CDP 注入已保存的华为云 Cookie；拿不到浏览器时回退系统浏览器。
 
@@ -184,7 +184,7 @@ tests/*.test.mjs             离线 mock 测试（27 个文件，457 项）
 
 ## 已知限制
 
-- SSE 超时、429 冷却阈值与 `Retry-After` 解析只在假 fetch / 假时钟下验证，未对真实上游压测；流式输出后不会透明重试（由调用方 / 宿主决定）。
+- SSE 超时、429 冷却阈值与 `Retry-After` 解析只在假 fetch / 假时钟下验证，未对真实上游压测；流式输出后不会透明重试（由调用方 / 宿主决定）。连续 429 的翻倍冷却与「成功响应不清冷却」只用离线测试验证，未在真实限流账号上复测等待时长。
 - 回显改写与 SSE 逐事件处理只在假 fetch / 假流下验证；真实上游的 raw id 变体与宿主 served 判定未做真机会话回归。
 - OfficeAce 上游目录不返回上下文与输出上限；插件用官方公开规格补全 7 个已知模型的上下文、输入模态与思考档并归一，目录真实值优先；输出上限不写。`glm-5.3-flash` / `kimi-k3` 的图片输入与思考档来自模型厂商官方文档，OfficeAce 网关未逐项实测；`glm-5.1` / `deepseek-v4-flash-0731` 只声明思考开、不列强度档；上游若上架新模型且未带上下文，新模型不显示上下文，等目录带真实值。
 - CodeArts 思考档由账号登录后调用 `POST /v1/model/thinking-variants` 动态读取，未登录静态表不写 `variants`；不同账号返回可能不同，以接口实际返回为准；非视觉模型带图的 406 只在既有实测记录里验证，未做全模型逐项回归。

@@ -567,7 +567,8 @@ m quota
 
 - `Retry-After`：`retryAfterMsOf` 支持 delta-seconds 与 HTTP-date；非队列 429 原样保留正文，响应头带
   `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
-  并按账号记冷却。OfficeAce `chatFetch` 也做同样的解析/冷却/脱敏。
+  并按账号记冷却。OfficeAce `chatFetch` 默认冷却 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
+  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；提示写明等待秒数与「可先切换到其他模型」。
 - 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
   403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
 - captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。

@@ -50,16 +50,50 @@ export function echoModelTargetOf(requestedModel) {
 // ---- 429 Retry-After、冷却与中文 hint --------------------------------------
 
 const COOLDOWN_MAX_MS = 30 * 60 * 1000
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 30_000
-const chatCooldowns = new Map() // sha256(appKey+base) → until ms
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000
+const COOLDOWN_STRIKE_WINDOW_MS = 10 * 60 * 1000
+const chatCooldowns = new Map() // sha256(appKey+base) → { until, strikes, lastAt }
+
+/** 测试用：清空 OfficeAce 对话冷却表。 */
+export function clearChatCooldowns() {
+  chatCooldowns.clear()
+}
 
 const HINT_402 = "上游返回 402（额度/余额不足）：请检查账号积分或套餐余量；插件不代扣费。"
 const HINT_403 = "上游权限或风控拒绝（403）：请稍后重试或确认账号已开通该模型；不是登录失效。"
 const HINT_404 = "上游返回 404：模型名不对，或该模型不在这个账号的套餐里。"
-const HINT_429 = "上游限流（429）：已按 Retry-After 记录账号冷却，冷却期内请求不再发往上游。"
+const HINT_429 = "OfficeAce 当前限流（429）：已暂停该账号的请求，稍后会自动恢复，也可以先切换到其他模型。"
 const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策略切换账号或模型。"
 const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
 const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
+
+function rateLimitHintOf(seconds) {
+  const secs = Math.max(1, Math.ceil(Number(seconds) || 0))
+  return `OfficeAce 当前限流（429），已暂停该账号约 ${secs} 秒；冷却期内请求不再发往上游，稍后会自动恢复，也可以先切换到其他模型。`
+}
+
+/** 连续 429 在 10 分钟内翻倍冷却，最长 30 分钟；返回本次等待毫秒。 */
+function nextRateLimitCooldownMs(key, retryAfter, nowMs) {
+  const headerMs = retryAfterMsOf(retryAfter, nowMs)
+  const base = Math.min(Math.max(headerMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS, 1_000), COOLDOWN_MAX_MS)
+  const prev = chatCooldowns.get(key)
+  const strikes =
+    prev && nowMs - prev.lastAt <= COOLDOWN_STRIKE_WINDOW_MS
+      ? Math.min(prev.strikes + 1, 6)
+      : 1
+  const waitMs = Math.min(base * (2 ** (strikes - 1)), COOLDOWN_MAX_MS)
+  chatCooldowns.set(key, { until: nowMs + waitMs, strikes, lastAt: nowMs })
+  return waitMs
+}
+
+/** 成功响应不能清掉刚写入的冷却；安静超过 10 分钟才忘掉连续计数。 */
+function noteCooldownSuccess(key, nowMs) {
+  const current = chatCooldowns.get(key)
+  if (!current) return
+  if (current.until <= nowMs && nowMs - current.lastAt > COOLDOWN_STRIKE_WINDOW_MS) {
+    chatCooldowns.delete(key)
+  }
+}
 
 /** Retry-After 秒数或 HTTP 日期 → 毫秒；不可读返回 undefined。 */
 export function retryAfterMsOf(value, now = Date.now()) {
@@ -592,7 +626,7 @@ export async function rewriteEchoResponse(response, requestedModel) {
  * @param {() => Promise<object|undefined>} [opts.renew] 硬续期（失败抛）
  * @returns {Promise<Response>}
  */
-export async function chatFetch({ input, init, credential, renew }) {
+export async function chatFetch({ input, init, credential, renew, now = Date.now }) {
   const req = input instanceof Request ? input : null
   const url =
     typeof input === "string"
@@ -611,14 +645,15 @@ export async function chatFetch({ input, init, credential, renew }) {
   const target = `${maasBase(credential)}${CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   const cKey = cooldownKeyOf(credential)
-  const coolingUntil = chatCooldowns.get(cKey) ?? 0
-  if (coolingUntil > Date.now()) {
-    const secs = Math.max(1, Math.ceil((coolingUntil - Date.now()) / 1000))
+  const nowMs = now()
+  const cooldown = chatCooldowns.get(cKey)
+  if (cooldown && cooldown.until > nowMs) {
+    const secs = Math.max(1, Math.ceil((cooldown.until - nowMs) / 1000))
     return Response.json(
       {
         error: {
           type: "rate_limit_exceeded",
-          message: `OfficeAce（华为 MaaS）账号限流冷却中，请 ${secs} 秒后再试（冷却期内请求未发往上游）`,
+          message: `OfficeAce（华为 MaaS）限流冷却中，请 ${secs} 秒后再试（冷却期内请求未发往上游；也可以先切换到其他模型）`,
           provider_status: 429,
         },
       },
@@ -627,7 +662,7 @@ export async function chatFetch({ input, init, credential, renew }) {
         headers: {
           "retry-after": String(secs),
           "x-magpie-error-category": "rate_limited",
-          "x-magpie-error-hint": encodeURIComponent(HINT_429),
+          "x-magpie-error-hint": encodeURIComponent(rateLimitHintOf(secs)),
         },
       },
     )
@@ -657,7 +692,7 @@ export async function chatFetch({ input, init, credential, renew }) {
   }
 
   if (response.ok) {
-    chatCooldowns.delete(cKey)
+    noteCooldownSuccess(cKey, now())
     return rewriteEchoResponse(response, requestedModel)
   }
 
@@ -692,7 +727,7 @@ export async function chatFetch({ input, init, credential, renew }) {
       renewal = "changed"
       const retry = await call(renewed)
       if (retry.ok) {
-        chatCooldowns.delete(cKey)
+        noteCooldownSuccess(cKey, now())
         return rewriteEchoResponse(retry, requestedModel)
       }
       finalStatus = retry.status
@@ -704,20 +739,22 @@ export async function chatFetch({ input, init, credential, renew }) {
     }
   }
 
-  const info = officeAceHintOf(finalStatus, finalText)
-  const headers = {
-    ...(info ? { "x-magpie-error-category": info.category, "x-magpie-error-hint": encodeURIComponent(info.hint) } : {}),
-  }
+  let info = officeAceHintOf(finalStatus, finalText)
+  const headers = {}
   const finalKind = errorKindOf(finalText)
   if (finalKind === "bad-app-key") {
     // 宿主对裸 401 会把账号标成需要重新登录；这里明确告诉它登录仍然有效。
     headers["x-magpie-sign-in"] = "kept"
   }
   if (finalStatus === 429) {
-    const retryMs = retryAfterMsOf(finalHeaders?.get?.("retry-after")) ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS
-    const waitMs = Math.min(Math.max(retryMs, 1_000), COOLDOWN_MAX_MS)
-    chatCooldowns.set(cKey, Date.now() + waitMs)
-    headers["retry-after"] = String(Math.max(1, Math.ceil(waitMs / 1000)))
+    const waitMs = nextRateLimitCooldownMs(cKey, finalHeaders?.get?.("retry-after"), now())
+    const secs = Math.max(1, Math.ceil(waitMs / 1000))
+    info = { category: "rate_limited", hint: rateLimitHintOf(secs) }
+    headers["retry-after"] = String(secs)
+  }
+  if (info) {
+    headers["x-magpie-error-category"] = info.category
+    headers["x-magpie-error-hint"] = encodeURIComponent(info.hint)
   }
 
   return Response.json(

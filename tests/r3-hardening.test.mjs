@@ -636,3 +636,71 @@ test("OfficeAce chat：429 解析 Retry-After、冷却期内不再请求、错�
     globalThis.fetch = realFetch
   }
 })
+
+test("OfficeAce chat：并发的成功响应不会清掉 429 写入的冷却", async () => {
+  const realFetch = globalThis.fetch
+  const cred = { appKey: "keep-cool-key", appSecret: "keep-cool-secret", maasBaseUrl: "https://keep-cool.example.test" }
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }) }
+  let calls = 0
+  let releaseSecond
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve })
+  globalThis.fetch = async () => {
+    calls += 1
+    if (calls === 1) return new Response("busy", { status: 429, headers: { "retry-after": "60" } })
+    await secondGate
+    return new Response(
+      JSON.stringify({ id: "ok", model: "glm-5.3", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }
+  try {
+    const now = () => 1_800_000_000_000
+    const first = chatFetch({ input: "https://keep-cool.example.test/v2/chat/completions", init, credential: cred, now })
+    const second = chatFetch({ input: "https://keep-cool.example.test/v2/chat/completions", init, credential: cred, now })
+    const a = await first
+    assert.equal(a.status, 429)
+    releaseSecond()
+    const b = await second
+    assert.equal(b.status, 200)
+    const c = await chatFetch({ input: "https://keep-cool.example.test/v2/chat/completions", init, credential: cred, now })
+    assert.equal(c.status, 429)
+    assert.match((await c.json()).error.message, /冷却/)
+    assert.equal(calls, 2, "成功响应后冷却仍有效，第三次请求不再发上游")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("OfficeAce chat：缺 Retry-After 默认冷却 60 秒，连续 429 翻倍并提示可切换模型", async () => {
+  const realFetch = globalThis.fetch
+  const cred = { appKey: "grow-cool-key", appSecret: "grow-cool-secret", maasBaseUrl: "https://grow-cool.example.test" }
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/glm-5.3", messages: [] }) }
+  let clock = 1_800_000_000_000
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response("busy", { status: 429 })
+  }
+  const run = () => chatFetch({ input: "https://grow-cool.example.test/v2/chat/completions", init, credential: cred, now: () => clock })
+  try {
+    const a = await run()
+    assert.equal(a.headers.get("retry-after"), "60")
+    const hint = decodeURIComponent(a.headers.get("x-magpie-error-hint") ?? "")
+    assert.match(hint, /60 秒/)
+    assert.match(hint, /切换到其他模型/)
+    const blocked = await run()
+    assert.equal(blocked.status, 429)
+    assert.match((await blocked.json()).error.message, /切换到其他模型/)
+    assert.equal(calls, 1)
+
+    clock += 61_000
+    const b = await run()
+    assert.equal(b.headers.get("retry-after"), "120")
+    clock += 121_000
+    const c = await run()
+    assert.equal(c.headers.get("retry-after"), "240")
+    assert.equal(calls, 3)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.3.9-local.20261219-r11 — 2026-12-19 OfficeAce 限流冷却体验改造
+
+- `src/chat.mjs`：429 冷却表改为 `{ until, strikes, lastAt }`；无 `Retry-After` 时默认冷却 60 秒；10 分钟内连续收到 429 时冷却翻倍（60→120→240…，上限 30 分钟）；成功响应不再删除尚未到期的冷却，避免并发在途请求把刚写入的冷却清掉。
+- `src/chat.mjs`：429 提示改为带等待秒数的中文说明（明确「冷却期内不再发往上游」「可先切换到其他模型」），本地冷却与上游 429 共用；`chatFetch` 新增可注入 `now` 供测试假时钟使用，并导出 `clearChatCooldowns`。
+- 测试：`tests/r3-hardening.test.mjs` 新增 2 条（并发成功不清冷却；缺 Retry-After 默认 60 秒且连续 429 翻倍、提示可切换模型），全量 459 项。
+- 文档：README / docs/internals.md 同步冷却策略与未验证边界；只改插件侧，不改宿主路由配置与账号设置。证据档：仓库离线测试；安装目录同步与重载见 STATE.md。
+
 ## 0.3.9-local.20261218-r10 — 2026-12-18 模型能力目录补全（输入模态 / 思考档）
 
 - `src/model-limits.mjs`：新增宿主推理档词表 `HOST_REASONING_LEVELS`、`reasoningLevelsOf()`、`variantsOfEfforts()`，过滤未知档位并生成 OpenCode `variants`。

@@ -16,7 +16,7 @@
 - `src/auto-maintenance.mjs`：默认 `disabled`，仅 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1` 时排期。
 - `src/auto-renew.mjs`：默认关闭；Magpie 供应商设置页开关 `auto_renew`（「自动续费保活」，开启前确认；运行时读取 `magpie.option("officeace", "auto_renew")`）、`options.autoRenew=true` 或 `MAGPIE_OFFICEACE_AUTO_RENEW=1` 时，通过华为云 BSS 官方接口给使用中的 OfficeAce 主资源打开自动续费开关（不立即下单/扣款）。
 - `scripts/doctor.mjs`、`scripts/probe-live.mjs`、`scripts/check-ua.mjs`：只读离线自检、经 3426 的只读探活（拒绝直连 3425）与出站 UA 静态检查。
-- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` / `auto-renew` 五个测试文件，共 457 项离线测试。
+- `tests/`：既有 21 个测试文件保留，新增 `redact` / `r3-hardening` / `safe-defaults` / `doctor-probe` / `auto-renew` 五个测试文件，共 459 项离线测试。
 - `README.md`、`NOTICE.md`、`CHANGELOG.md`、`docs/internals.md`、`package.json` 元数据、`assets/`、`.github/`、`.gitattributes`、`.gitignore`：仓库文档与元数据整理为本组织仓库风格；不改插件协议与测试语义。
 
 原型与设计参考：本地 `magpie-marvis` 与 `magpie-bohr` 的实现模式。第三轮本地加固未引入新的第三方代码。
