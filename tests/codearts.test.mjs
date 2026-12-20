@@ -389,6 +389,41 @@ test("a tool call stays its own turn, and its replies are never folded", () => {
   assert.equal(merged[4].content, "done\n\nand more")
 })
 
+test("empty assistant messages are dropped before joining turns", () => {
+  const messages = [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "" },
+    { role: "user", content: "again" },
+    { role: "assistant" },
+    { role: "assistant", content: null },
+    { role: "assistant", content: [] },
+    { role: "assistant", content: "   " },
+    { role: "assistant", content: [{ type: "text", text: " " }] },
+    { role: "assistant", content: "real" },
+  ]
+  const out = x.prepareChatBody({ model: "deepseek-v4.1-flash", messages })
+  assert.deepEqual(out.body.messages, [
+    { role: "user", content: "hi\n\nagain" },
+    { role: "assistant", content: "real" },
+  ])
+  // the caller's own messages are never mutated
+  assert.equal(messages[1].content, "")
+  assert.equal(messages.length, 9)
+})
+
+test("assistant turns with tool calls are kept even when content is empty", () => {
+  const messages = [
+    { role: "user", content: "read" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "ok" },
+    { role: "assistant", content: null, function_call: { name: "read", arguments: "{}" } },
+  ]
+  const out = x.prepareChatBody({ model: "deepseek-v4.1-flash", messages })
+  assert.deepEqual(out.body.messages.map((m) => m.role), ["user", "assistant", "tool", "assistant"])
+  assert.equal(out.body.messages[1].tool_calls.length, 1)
+  assert.equal(out.body.messages[3].function_call.name, "read")
+})
+
 test("content parts are concatenated, not stringified", () => {
   const messages = [
     { role: "user", content: [{ type: "text", text: "a" }] },

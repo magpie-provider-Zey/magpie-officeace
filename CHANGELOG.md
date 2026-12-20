@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.3.9-local.20261221-r12 — 2026-12-21 CodeArts 丢弃空 assistant 消息
+
+- `src/codearts/index.mjs`：`prepareChatBody` 在合并相邻同角色消息前调用新增的 `dropEmptyAssistantMessages`，丢掉没有 `content`（缺失、`null`、空串、纯空白、空数组或只含空白文本片段）且没有 `tool_calls` / `function_call` 的 assistant 消息；避免上游回 `InferHub.ModelArts.81001.400`（`message[N] as 'assistant' must have 'content' or 'tool_calls'`）后宿主把该成员短暂列入失败。带工具调用或非空内容的 assistant 消息保留，调用方数组不被修改。
+- 测试：`tests/codearts.test.mjs` 新增 2 条（空 assistant 丢弃并合并后续同角色消息、带工具调用的空内容 assistant 保留），全量 461 项。
+- 文档：CHANGELOG 同步；只改插件请求体整形，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261219-r11 — 2026-12-19 OfficeAce 限流冷却体验改造
 
 - `src/chat.mjs`：429 冷却表改为 `{ until, strikes, lastAt }`；无 `Retry-After` 时默认冷却 60 秒；10 分钟内连续收到 429 时冷却翻倍（60→120→240…，上限 30 分钟）；成功响应不再删除尚未到期的冷却，避免并发在途请求把刚写入的冷却清掉。

@@ -1024,6 +1024,12 @@ function prepareChatBody(parsed, { thinking = true, effort } = {}) {
   if (!parsed || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) return null
   const body = { ...parsed, model: upstreamModelId(parsed.model) }
   const names = shortenToolNames(body)
+  // An assistant turn with neither content nor tool calls is refused by the
+  // gateway (`InferHub.ModelArts.81001.400`: "message[N] as 'assistant' must
+  // have 'content' or 'tool_calls'"). Agent histories can contain such turns
+  // after a rebuild; drop them before the turn order is joined.
+  const cleaned = dropEmptyAssistantMessages(body)
+  if (cleaned) body.messages = cleaned
   // Before anything is signed: the gateway refuses the turn order itself, so
   // a caller that talks in several user messages in a row never gets an answer.
   const turns = mergeConsecutiveTurns(body)
@@ -1109,6 +1115,49 @@ function mergeConsecutiveTurns(body) {
     }
   }
   return touched ? merged : null
+}
+
+/**
+ * Drop assistant turns that carry neither content nor tool calls. Returns the
+ * new message list, or null when every assistant turn has something to say
+ * (so the caller keeps the body it was given). The caller's list is never
+ * mutated.
+ */
+function dropEmptyAssistantMessages(body) {
+  const messages = body.messages
+  if (!Array.isArray(messages)) return null
+  let touched = false
+  const kept = []
+  for (const message of messages) {
+    if (isEmptyAssistantTurn(message)) {
+      touched = true
+      continue
+    }
+    kept.push(message)
+  }
+  return touched ? kept : null
+}
+
+function isEmptyAssistantTurn(message) {
+  if (!message || typeof message !== "object" || message.role !== "assistant") return false
+  if (hasCalls(message)) return false
+  return isEmptyContent(message.content)
+}
+
+function isEmptyContent(content) {
+  if (content === undefined || content === null) return true
+  if (typeof content === "string") return content.trim() === ""
+  if (Array.isArray(content)) {
+    return content.every((part) => {
+      if (typeof part === "string") return part.trim() === ""
+      if (!part || typeof part !== "object") return true
+      if (part.type === "text" || part.type === "input_text" || part.type === "output_text") {
+        return String(part.text ?? "").trim() === ""
+      }
+      return false
+    })
+  }
+  return false
 }
 
 /** Can these two adjacent messages be read as one turn? */
@@ -4538,7 +4587,7 @@ export const _internal = {
   claimBenefit, ensureBenefitClaimed, parseAgentModel, fetchAgentModels,
   readGrants, recordGrant, readUnconfirmed, recordUnconfirmed, grantExpiry, grantBatches, soonestLapse, fetchCreditBatches,
   PACKAGE_CREDIT_PAGE_URL, OPS_CREDIT_OVERVIEW_URL, OPS_CREDIT_CAMPAIGN_URL,
-  toBytes, isBenefitModel, prepareChatBody, mergeConsecutiveTurns, joinContent, signedFetch, signedGet,
+  toBytes, isBenefitModel, prepareChatBody, dropEmptyAssistantMessages, mergeConsecutiveTurns, joinContent, signedFetch, signedGet,
   TOOL_NAME_LIMIT, cutToolName, shortenToolNames, restoreToolNames, restoreToolNamesInStream,
   DSML_ALIASES, dsmlNameFix, fixDsmlNames, fixDsmlCompletion, fixDsmlInStream, antmlToDsml, toolCallFnToDsml, xmlCallToDsml,
   parseSseEvents, errorCodeOf, errorMessageOf, isStaleCredential, isRateLimitCode, embeddedErrorStatus, isNotMultimodal, classifyHead,
