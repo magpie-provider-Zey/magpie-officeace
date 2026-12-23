@@ -66,6 +66,63 @@ const HINT_429 = "OfficeAce 当前限流（429）：已暂停该账号的请求�
 const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策略切换账号或模型。"
 const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
 const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
+const HINT_CONTENT = "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。"
+
+/**
+ * 上游在推理开始后的内容拒绝：`InferHub.ModelArts.81011.403`（或短码 `81011`）。
+ * 这是这次请求被内容审核拦下，不是账号问题：不重试、不换号。
+ */
+const CONTENT_FILTER_CODE = /(?:^|\.)81011(?:\.|$)|ModelArts\.81011\./i
+
+export function isContentFilterCode(value) {
+  return CONTENT_FILTER_CODE.test(String(value ?? ""))
+}
+
+/** 报文里的内容拒绝码（字段或括号里的 code），没有返回 ""。 */
+function contentRefusalCodeOfText(text) {
+  const body = String(text ?? "")
+  const m = /"(?:error_code|code)"\s*:\s*"([^"]+)"/.exec(body)
+  if (m && isContentFilterCode(m[1])) return m[1]
+  if (/InferHub\.ModelArts\.81011\.403|\(81011\)/.test(body)) return "InferHub.ModelArts.81011.403"
+  return ""
+}
+
+/** SSE 事件里的内容拒绝码（不是回答事件），没有返回 ""。 */
+function contentRefusalCodeOfEvent(ev) {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return ""
+  if (Array.isArray(ev.choices) && ev.choices.length > 0) return ""
+  if (typeof ev.error_code === "string" && isContentFilterCode(ev.error_code)) return ev.error_code
+  if (typeof ev.code === "string" && isContentFilterCode(ev.code)) return ev.code
+  if (typeof ev.error?.code === "string" && isContentFilterCode(ev.error.code)) return ev.error.code
+  for (const said of [ev.error_msg, ev.message, ev.error, ev.error?.message]) {
+    if (typeof said === "string" && isContentFilterCode(said)) return "InferHub.ModelArts.81011.403"
+  }
+  return ""
+}
+
+/** 内容拒绝的收尾帧：明确 content_filter 错误帧 + finish_reason content_filter + [DONE]。 */
+function contentRefusalFrames(code, payload, requestedModel, fallbackId = "") {
+  let said = ""
+  let id = ""
+  try {
+    const ev = JSON.parse(payload)
+    said = String(ev?.error_msg ?? ev?.message ?? ev?.error?.message ?? "")
+    id = typeof ev?.id === "string" ? ev.id : ""
+  } catch {}
+  id = id || fallbackId
+  if (!said) said = HINT_CONTENT
+  else if (!said.includes(HINT_CONTENT)) said = `${said}（${HINT_CONTENT}）`
+  const chunk = {
+    id: id || `chatcmpl-${createHash("sha256").update(String(code) + payload).digest("hex").slice(0, 12)}`,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }],
+  }
+  if (requestedModel) chunk.model = requestedModel
+  return `data: ${JSON.stringify({ error: { message: redactText(said), type: "content_filter", code, status: 400, category: "content_filtered", hint: HINT_CONTENT } })}\n\n`
+    + `data: ${JSON.stringify(chunk)}\n\n`
+    + "data: [DONE]\n\n"
+}
 
 function rateLimitHintOf(seconds) {
   const secs = Math.max(1, Math.ceil(Number(seconds) || 0))
@@ -117,6 +174,7 @@ function cooldownKeyOf(cred) {
 function officeAceHintOf(status, text = "") {
   const body = String(text ?? "")
   if (CAPTCHA_PATTERN.test(body)) return { category: "captcha_required", hint: HINT_CAPTCHA }
+  if (isContentFilterCode(contentRefusalCodeOfText(body))) return { category: "content_filtered", hint: HINT_CONTENT }
   if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
   if (status === 403) {
     if (/风控|risk[\s_-]?control|blacklist|黑名单/i.test(body)) return { category: "risk_control", hint: "上游风控拦截（403）：请稍后重试或更换网络出口；不是登录失效。" }
@@ -236,6 +294,8 @@ function rewriteSseModel(stream, requestedModel) {
   let pending = ""
   let eventLines = []
   let finished = false
+  let refused = false
+  let lastId = ""
   const emitRaw = (controller, lines) => {
     for (const raw of lines) controller.enqueue(enc.encode(raw + "\n"))
   }
@@ -267,6 +327,19 @@ function rewriteSseModel(stream, requestedModel) {
       return
     }
     if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+      emitRaw(controller, lines)
+      return
+    }
+    if (typeof ev.id === "string" && ev.id) lastId = ev.id
+    const refusal = contentRefusalCodeOfEvent(ev)
+    if (refusal) {
+      refused = true
+      const frames = contentRefusalFrames(refusal, joined, requestedModel, lastId)
+      const nl = lines.some((line) => line.endsWith("\r")) ? "\r\n" : "\n"
+      controller.enqueue(enc.encode(frames.replace(/\n/g, nl)))
+      return
+    }
+    if (!requestedModel) {
       emitRaw(controller, lines)
       return
     }
@@ -309,6 +382,12 @@ function rewriteSseModel(stream, requestedModel) {
           pending = pending.slice(idx + 1)
           if (raw === "" || raw === "\r") {
             flushEvent(controller)
+            if (refused) {
+              finished = true
+              void reader.cancel().catch(() => {})
+              controller.close()
+              return
+            }
             controller.enqueue(enc.encode(raw + "\n"))
             produced = true
           } else {
@@ -560,7 +639,7 @@ async function rewriteAmbiguousResponse(response, requestedModel) {
     const headers = new Headers(response.headers)
     headers.delete("content-length")
     headers.delete("content-encoding")
-    return new Response(rewriteSseModel(replayStream(reader, chunks), requestedModel), {
+    return new Response(rewriteSseModel(replayStream(reader, chunks), requestedModel || null), {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -579,22 +658,24 @@ async function rewriteAmbiguousResponse(response, requestedModel) {
 /**
  * 成功响应回显：把 JSON / SSE 里的 model 统一改写为请求的公开模型 id，
  * 避免上游 raw id 泄漏与宿主误判换模型。错误响应保持原样。
+ * SSE 同时监听流中的内容拒绝（`InferHub.ModelArts.81011.403`），按 content_filter 收尾。
  */
 export async function rewriteEchoResponse(response, requestedModel) {
   const targetModel = echoModelTargetOf(requestedModel)
-  if (!response || !response.ok || !targetModel || response.status === 204 || response.status === 205) return response
+  if (!response || !response.ok || response.status === 204 || response.status === 205) return response
   const rawType = response.headers.get("content-type") || ""
   const type = rawType.trim().toLowerCase()
   const headers = new Headers(response.headers)
   if (type.includes("text/event-stream") && response.body) {
     headers.delete("content-length")
     headers.delete("content-encoding")
-    return new Response(rewriteSseModel(response.body, targetModel), {
+    return new Response(rewriteSseModel(response.body, targetModel || null), {
       status: response.status,
       statusText: response.statusText,
       headers,
     })
   }
+  if (!targetModel) return response
   if (type.includes("application/json") || type.includes("+json")) {
     let text
     try {
@@ -742,6 +823,7 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
   let info = officeAceHintOf(finalStatus, finalText)
   const headers = {}
   const finalKind = errorKindOf(finalText)
+  const refusedCode = contentRefusalCodeOfText(finalText)
   if (finalKind === "bad-app-key") {
     // 宿主对裸 401 会把账号标成需要重新登录；这里明确告诉它登录仍然有效。
     headers["x-magpie-sign-in"] = "kept"
@@ -755,6 +837,25 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
   if (info) {
     headers["x-magpie-error-category"] = info.category
     headers["x-magpie-error-hint"] = encodeURIComponent(info.hint)
+  }
+
+  if (refusedCode) {
+    return Response.json(
+      {
+        error: {
+          type: "content_filter",
+          code: refusedCode,
+          status: 400,
+          message:
+            `OfficeAce（华为 MaaS）内容过滤拦截（HTTP ${finalStatus}）：` +
+            `${redactSummary(finalText, 200)}` +
+            `${info?.hint ? `（${redactText(info.hint)}）` : ""}`,
+          provider_status: finalStatus,
+          renewal_outcome: renewal,
+        },
+      },
+      { status: 400, headers },
+    )
   }
 
   return Response.json(

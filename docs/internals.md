@@ -560,6 +560,7 @@ m quota
   拼接后解析并重发单行；改写 model 或折叠多行 data 时只重写 data 行，同块的 `event:` / `id:` / `retry:` / 注释行按原顺序与行尾保留；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
 - `doubleWriteReasoning`：非空 `reasoning_content` 与 `reasoning` 同时写；折叠 message 同样双写。
 - `parseSseEvents` 同步支持多行 `data:`。
+- 内容拒绝：流式转发在 `normalizeSseStream` 之后接 `stopOnContentRefusalStream`，遇到 `InferHub.ModelArts.81011.403`（或短码 `81011`）的非 choices 事件即改为发出 `content_filter` 错误帧 + `finish_reason: "content_filter"` stop 帧 + `[DONE]`，取消上游 reader 并关闭流；`foldAnswer`、首包 `classifyHead`、非 2xx 路径同码统一返回 400 `error.type: "content_filter"` 与 `x-magpie-error-category: content_filtered`。OfficeAce `rewriteSseModel` 行为相同。
 - 首包用 `fetchWithFirstByteTimeout`（Promise.race + AbortController，调用方 abort 仍为 AbortError），响应体用
   `withIdleTimeoutResponse` 包一层空闲超时计时。重试只发生在响应交给调用方之前（`handedOver` 之后不再重试）。
 

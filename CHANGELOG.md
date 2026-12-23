@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.3.9-local.20261223-r13 — 2026-12-23 流式中 InferHub.ModelArts.81011.403 按 content_filter 收尾
+
+- `src/codearts/index.mjs`：新增内容拒绝码判定 `isContentFilterCode`（匹配 `InferHub.ModelArts.81011.403`、`ModelArts.81011.403` 与短码 `81011`）；SSE 读流在 `normalizeSseStream` 后经过新增的 `stopOnContentRefusalStream`，推理开始后遇到 81011 事件时发出明确的 `content_filter` 错误帧（type/code/status/category/hint）、`finish_reason: "content_filter"` 的 stop 帧与 `data: [DONE]` 后取消上游 reader，不透传原始 `error_code` 事件，也不再输出拒绝后的事件。
+- `src/codearts/index.mjs`：非流式折叠（`foldAnswer`）遇到 81011 不再折叠成正常回答或空回复，返回 400 JSON（`error.type: "content_filter"`，带 `x-magpie-error-category: content_filtered` 与中文 hint）；首包 81011 经 `embeddedErrorStatus` 走同一 400 路径；非 2xx 的 81011 同样按内容拒绝返回，不标登录失效。`errorResponse` 在 `content_filtered` 分类下写 `error.type: "content_filter"`（对齐 magpie 的 content_filter 约定）。
+- `src/chat.mjs`：OfficeAce `rewriteSseModel` 同步监听流中的 81011 事件，按同一形状的 `content_filter` 错误帧 + stop 帧 + `[DONE]` 收尾并停读上游（无回显目标时也不写 `model: null`）；非 2xx 的 81011 归入 `content_filtered` 分类并返回 400 `content_filter` 错误体；`officeAceHintOf` 优先识别内容拒绝码；导出 `isContentFilterCode`。
+- 测试：新增 `tests/codearts-stream.test.mjs` 14 条（CodeArts 流中 81011 收尾、跨 chunk 切分、短码/嵌套 error、非流式折叠首包与非首包、正常流不受影响、回答文字提到 81011 不误判；OfficeAce 流式收尾、停读、id/CRLF 保留、未知模型不回写 `model:null`、非 2xx 81011、码判定），全量 475 项。
+- 文档：CHANGELOG 同步；只改插件侧对话转发与测试，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261221-r12 — 2026-12-21 CodeArts 丢弃空 assistant 消息
 
 - `src/codearts/index.mjs`：`prepareChatBody` 在合并相邻同角色消息前调用新增的 `dropEmptyAssistantMessages`，丢掉没有 `content`（缺失、`null`、空串、纯空白、空数组或只含空白文本片段）且没有 `tool_calls` / `function_call` 的 assistant 消息；避免上游回 `InferHub.ModelArts.81001.400`（`message[N] as 'assistant' must have 'content' or 'tool_calls'`）后宿主把该成员短暂列入失败。带工具调用或非空内容的 assistant 消息保留，调用方数组不被修改。

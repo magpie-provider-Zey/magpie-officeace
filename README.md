@@ -34,6 +34,7 @@
 - 回显：流式与非流式成功响应里的 `model` 统一改写为请求的公开模型 id（含大小写不同、日期别名、未知 raw id；流式缺 model 的 choices 事件也补齐），不泄漏上游 raw id。reasoning 与 usage 原样保留。
 - 输出上限：`MAX_OUTPUT_TOKENS = 32000`；聊天基址固定为 `/api/v1`（`/api/v2` 回 400 `InferHub.APIG.0101.404`）。
 - SSE 与 reasoning：`normalizeSseStream` 跨 chunk 逐行解析，未改动事件保留 LF/CRLF/空行；多行 `data:` 用 `\n` 拼接后解析并重发单行，改写 model 或折叠多行 data 时只重写 data 行，保留同块的 `event:` / `id:` / `retry:` / 注释行；`[DONE]` 完整即停读并取消上游 reader；上游未发 `[DONE]` 时补齐。非流式与流式都把 `reasoning_content` 与 `reasoning` 双写。
+- 内容拒绝收尾：推理开始后网关回 `InferHub.ModelArts.81011.403`（或短码 `81011`）时，SSE 以明确的 `content_filter` 错误帧（`error.type: "content_filter"`、`code`、`status: 400`、`category`、`hint`）、`finish_reason: "content_filter"` 的 stop 帧与 `[DONE]` 结束并停读上游，不透传原始 `error_code` 事件、不输出拒绝后的事件；非流式折叠与首包同码返回 400 `content_filter` 错误体并带 `x-magpie-error-category: content_filtered`。
 - 超时：首包超时默认 60 秒、SSE 空闲超时默认 120 秒，替代整请求硬墙钟。输出前超时返回 504（`first_byte_timeout` / `stream_idle_timeout`）；流一旦交给调用方不自动重试，超时以 TimeoutError 结束流。
 - 错误与冷却：429 解析并透传 `Retry-After`（秒数或 HTTP 日期），同时记账号冷却（默认 30 秒、上限 30 分钟；冷却期直接返回 429 `account_cooldown`，不发上游）。402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort 带中文 hint，走 `x-magpie-error-category` 与 UTF-8 percent-encode 的 `x-magpie-error-hint` 响应头；403/404/5xx 保留上游正文原样。
 - 验证码：遇到 `captcha` / 验证码 / 人机验证 / 滑块时如实上报为 `captcha_required`，hint 明写不代为识别或绕过；请在官方页面手动完成后重试。
@@ -50,6 +51,7 @@
 - 上下文与 tag：7 个已知模型的公开上下文规格写在 `FALLBACK_MODELS`（`glm-5.1` 202,752；`deepseek-v4.1-flash` / `kimi-k3` 1,048,576；其余 1,000,000）；上游目录若返回真实 `context_length` / `max_input_tokens` / `max_tokens` 则以目录为准。统一经 `src/model-limits.mjs` 归一：>= 1,000,000 写 `1,000,000`（前端显示 `1M`，不出现 `1.0M`），< 1,000,000 保留真实值并带 K tag（`glm-5.1` → `203K`）；未知模型不写 limit/tag。上游目录不返回输出上限，不写 `output`，不猜 128K。
 - 输入与思考档：模型条目同时写顶层 `attachment` / `reasoning` / `modalities` 与 `capabilities.{reasoning,attachment,input,efforts}`；有真实档位的模型生成 `variants`（键落在宿主词表内）。官方规格与逐模型差异见下方「模型目录」。
 - 回显：成功响应（JSON 与 SSE 逐事件）里的 `model` 统一改写为请求的公开模型 id（旧 id / raw id 归一到 `deepseek-v4.1-flash-1017`），流式缺 model 的 choices 事件补齐，不泄漏上游 raw id；错误响应保持原样。
+- 内容拒绝：流式中 `InferHub.ModelArts.81011.403` 以 `content_filter` 错误帧、`finish_reason: "content_filter"` 的 stop 帧与 `[DONE]` 收尾并停读上游（不回写 `model: null`）；非 2xx 同码返回 400 `content_filter` 错误体与 `content_filtered` 分类头。
 - 聊天错误：429 解析 `Retry-After` 并按凭据哈希记冷却（无 `Retry-After` 默认 60 秒；10 分钟内连续 429 冷却翻倍，上限 30 分钟；冷却期内直接返回 429，且并发的成功响应不会清掉已写入的冷却）。提示里写明等待秒数，并建议先切换到其他模型；402 / 403 / 404 / 5xx / captcha 带中文 hint 与分类头；错误文案与上游摘要经 `src/redact.mjs` 脱敏。`APIG.1009`（模型密钥被拒，与登录无关）不触发续期，响应带 `x-magpie-sign-in: kept`，不会被宿主误标成登录失效。
 - 未接入 MaaS：凭据缺 `modelAppKey` 时卡片 plan 显示「未接入 MaaS」，不误报登录失效；`usage()` / `loader()` / `models()` 会在缓存期内自动补拉 `model_info`，补到即可用模型。
 - 受控浏览器：打开 MaaS 控制台时用按账号复用的持久 profile + CDP 注入已保存的华为云 Cookie；拿不到浏览器时回退系统浏览器。
