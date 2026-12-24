@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { combineTags, ensureNameIncludesId, idKey, mergeContextTag, modelLimits, stripContextTag } from "../src/model-limits.mjs"
-import { liveModels, modelEntry, staticModels } from "../src/models.mjs"
+import { liveModels, modelEntry, staticModels, UNAVAILABLE_IDS } from "../src/models.mjs"
 import { clearTokenRatesCache, fetchCatalog, fetchTokenRates } from "../src/api.mjs"
 import { chatFetch, modelOfBody, stripPrefix } from "../src/chat.mjs"
 import { OfficeAceAuthPlugin } from "../index.mjs"
@@ -104,13 +104,15 @@ test("combineTags：合并多份已有 tag，去掉上下文 K/M 标记并去重
 
 // ---- OfficeAce 模型表 ------------------------------------------------------
 
-test("OfficeAce 静态表：只列 7 个已知可计费模型，上下文归一且不猜输出", () => {
+test("OfficeAce 静态表：只列 2026-12-24 实发可用的 5 个模型，上下文归一且不猜输出", () => {
   const models = staticModels(BASE)
-  assert.equal(Object.keys(models).length, 7)
+  assert.equal(Object.keys(models).length, 5)
+  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.2", "glm-5.3", "glm-5.3-flash", "kimi-k3"])
   for (const [id, entry] of Object.entries(models)) {
     assert.equal(entry.id, id)
     assert.ok(idKey(entry.name).includes(idKey(id)), `${id} 的显示名缺公开 id：${entry.name}`)
     assert.ok(entry.api?.id, `${id} 缺 api.id`)
+    assert.equal(entry.api.id, id, `${id} 的 api.id 应与公开 id 一致`)
     assert.ok(entry.limit?.context > 0, `${id} 应有上下文`)
     assert.equal(entry.limit?.output, undefined, `${id} 不应猜输出上限`)
   }
@@ -121,8 +123,11 @@ test("OfficeAce 静态表：只列 7 个已知可计费模型，上下文归一�
   assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 只作请求别名，不再作为公开条目")
   assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
   assert.equal(models["glm-5.3-flash"].tag, undefined, ">=1M 不写上下文 tag")
-  assert.equal(models["glm-5.1"].limit.context, 202_752)
-  assert.equal(models["glm-5.1"].tag, "203K")
+  // 2026-12-24 实发：glm-5.1 回 404 ModelArts.81009、deepseek-v4-flash-0731 回 401 ModelArts.81003，从静态表剔除
+  assert.equal(models["glm-5.1"], undefined, "过时模型 glm-5.1 不再进静态表")
+  assert.equal(models["deepseek-v4-flash-0731"], undefined, "过时模型 deepseek-v4-flash-0731 不再进静态表")
+  assert.ok(UNAVAILABLE_IDS.has("glm-5.1") && UNAVAILABLE_IDS.has("deepseek-v4-flash-0731"), "两个过时 id 进 UNAVAILABLE_IDS")
+  assert.equal(UNAVAILABLE_IDS.has("deepseek-v4.1-flash-1017"), false, "上游真 id 1017 不在不可用名单")
 })
 
 test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真实 context 归一/加 tag", () => {
@@ -166,12 +171,12 @@ test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真�
   assert.equal(unknown["unknown-model"].tag, undefined)
   // 已知模型目录带真实上下文时以目录为准，再归一
   const withCatalogContext = liveModels(
-    [{ id: "glm-5.1", name: "GLM-5.1", context_length: 131_072 }],
+    [{ id: "glm-5.3", name: "GLM-5.3", context_length: 131_072 }],
     BASE,
     null,
   )
-  assert.equal(withCatalogContext["glm-5.1"].limit.context, 131_072)
-  assert.equal(withCatalogContext["glm-5.1"].tag, "131K")
+  assert.equal(withCatalogContext["glm-5.3"].limit.context, 131_072)
+  assert.equal(withCatalogContext["glm-5.3"].tag, "131K")
 })
 
 test("modelEntry：没有真实上下文时不写 limit.context，也不写默认 1M/128K", () => {
@@ -221,8 +226,6 @@ test("OfficeAce 静态表能力：看图/模态/思考档按模型声明，不�
   const expected = {
     "glm-5.3-flash": { image: true, efforts: ["low", "high", "max"] },
     "deepseek-v4.1-flash-1017": { image: true, efforts: ["none", "low", "high", "max"] },
-    "deepseek-v4-flash-0731": { image: false, efforts: [] },
-    "glm-5.1": { image: false, efforts: [] },
     "glm-5.2": { image: false, efforts: ["none", "high", "max"] },
     "glm-5.3": { image: false, efforts: ["low", "high", "max"] },
     "kimi-k3": { image: true, efforts: ["low", "high", "max"] },
@@ -252,7 +255,7 @@ test("OfficeAce liveModels：按 raw id 补能力，未知模型保持纯文本�
   const models = liveModels(
     [
       { id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" },
-      { id: "glm-5.1", name: "GLM-5.1" },
+      { id: "glm-5.3-flash", name: "GLM-5.3-Flash" },
       { id: "unknown-model", name: "Unknown" },
     ],
     BASE,
@@ -260,10 +263,29 @@ test("OfficeAce liveModels：按 raw id 补能力，未知模型保持纯文本�
   )
   assert.equal(models["deepseek-v4.1-flash-1017"].capabilities.input.image, true)
   assert.deepEqual(models["deepseek-v4.1-flash-1017"].capabilities.efforts, ["none", "low", "high", "max"])
-  assert.equal(models["glm-5.1"].capabilities.input.image, false)
-  assert.equal(models["glm-5.1"].variants, undefined)
+  assert.equal(models["glm-5.3-flash"].capabilities.input.image, true)
+  assert.deepEqual(models["glm-5.3-flash"].capabilities.efforts, ["low", "high", "max"])
   assert.equal(models["unknown-model"].capabilities.input.image, false)
   assert.equal(models["unknown-model"].variants, undefined)
+})
+
+test("OfficeAce liveModels：目录里出现过时/404 的 id 即使无倍率表也不列出", () => {
+  const rows = [
+    { id: "glm-5.1", name: "GLM-5.1" },
+    { id: "deepseek-v4-flash-0731", name: "DeepSeek-V4-Flash-0731" },
+    { id: "glm-5.2-router", name: "glm-5.2-router" },
+    { id: "deepseek-v4.1-flash-qianfan", name: "qianfan" },
+    { id: "deepseek-v4.1-flash-1017-host", name: "1017-host" },
+    { id: "kimi-k3-test-1009", name: "kimi-k3-test-1009" },
+    { id: "deepseek-v4-flash", name: "deepseek-v4-flash" },
+    { id: "glm-5.4", name: "GLM-5.4", context_length: 1_000_000 },
+    { id: "deepseek-v4.1-flash", name: "deepseek-v4.1-flash" },
+    { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
+  ]
+  const models = liveModels(rows, BASE, null)
+  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.4"])
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017")
+  assert.equal(models["glm-5.4"].limit.context, 1_000_000)
 })
 
 test("OfficeAce stripPrefix：思考档字段归一为 reasoning_effort，无档位模型清掉", () => {
@@ -277,10 +299,12 @@ test("OfficeAce stripPrefix：思考档字段归一为 reasoning_effort，无档
   assert.equal("reasoningEffort" in camel, false)
   const header = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.2", messages: [] }), { effort: "MAX" }))
   assert.equal(header.reasoning_effort, "max")
-  const noEffort = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.1", reasoning_effort: "high", messages: [] })))
-  assert.equal("reasoning_effort" in noEffort, false)
+  // 已从表里删除的过时模型按未知模型处理：原样透传，不再清字段
+  const stale = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.1", reasoning_effort: "high", messages: [] })))
+  assert.equal(stale.reasoning_effort, "high")
   const unknown = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/unknown-model", reasoning_effort: "high", messages: [] })))
   assert.equal(unknown.reasoning_effort, "high", "未知模型保持原样")
+  assert.equal(JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/deepseek-v4.1-flash", messages: [] }))).model, "deepseek-v4.1-flash-1017", "旧裸 id 别名照旧映射到 1017")
 })
 
 test("OfficeAce chatFetch：X-Magpie-Effort 头写入有档位模型的 reasoning_effort", async () => {
@@ -391,7 +415,7 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
     assert.ok(models["deepseek-v4.1-flash-0930"], "要回退账号原目录，不是静态表")
     assert.ok(models["deepseek-v4.1-flash-1017"], "上游真 id 1017 不再被剔除")
     assert.equal(models["deepseek-v4-pro"], undefined)
-    assert.equal(models["glm-5.1"], undefined, "不能回退静态 7 个")
+    assert.equal(models["glm-5.1"], undefined, "过时模型不在原目录里，也不能回退静态表带出")
   })
 
   // 零交集：同样回退原目录，保证非空
@@ -435,9 +459,10 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
   }
   await withFetch(handlerDisabled, async () => {
     const models = await plugin.provider.models({}, { auth: authOf(cred) })
-    assert.equal(models["glm-5.3"], undefined, "显式禁用模型不能因回退静态 7 模型重新列出")
+    assert.equal(models["glm-5.3"], undefined, "显式禁用模型不能因回退静态表重新列出")
     assert.equal(models["kimi-k3"], undefined, "布尔字符串与大小写稳健过滤")
-    assert.ok(models["glm-5.1"], "未禁用的静态兜底模型可以保留")
+    assert.ok(models["glm-5.2"], "未禁用的静态兜底模型可以保留")
+    assert.equal(models["glm-5.1"], undefined, "过时模型不再作为静态兜底列出")
     const loaded = await plugin.auth.loader(async () => authOf(cred))
     const blocked = await loaded.fetch(`${BASE}/v2/chat/completions`, {
       method: "POST",

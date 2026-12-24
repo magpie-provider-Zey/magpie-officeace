@@ -114,16 +114,17 @@ export async function runDoctor({
       const officeCfg = {}
       await office.config(officeCfg)
       const officeModels = officeCfg.provider?.officeace?.models ?? {}
-      add(Object.keys(officeModels).length === 7, "OfficeAce 静态配置 7 个已知可计费模型", "静态模型表缺失或数量不符")
+      add(Object.keys(officeModels).length === 5, "OfficeAce 静态配置 5 个实发可用模型", "静态模型表缺失或数量不符")
       const officeNameOk = Object.values(officeModels).every((m) => {
         const key = (v) => String(v ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "")
         return key(m?.name).includes(key(m?.id))
       })
       add(officeNameOk, "OfficeAce 静态模型显示名包含公开 id 字母数字", "显示名会触发 raw id 暴露")
-      add(officeModels["glm-5.1"]?.limit?.context === 202_752 && officeModels["glm-5.1"]?.tag === "203K", "OfficeAce <1M 保留真实 context 并带 K tag（203K）", JSON.stringify(officeModels["glm-5.1"]?.limit ?? {}))
+      add(officeModels["glm-5.3"]?.limit?.context === 1_000_000 && officeModels["glm-5.3"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3"]?.limit ?? {}))
       add(officeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && officeModels["glm-5.3-flash"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3-flash"] ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.limit?.context === 1_000_000, "OfficeAce 1,048,576 归一为 1,000,000（前端显示 1M）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.limit ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.api?.id === "deepseek-v4.1-flash-1017", "OfficeAce 公开 id 带日期，api.id 直接是上游真 id 1017（旧裸 id 上游 429）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.api ?? {}))
+      add(officeModels["glm-5.1"] === undefined && officeModels["deepseek-v4-flash-0731"] === undefined, "OfficeAce 过时模型（glm-5.1 / 0731）不进静态表", JSON.stringify(Object.keys(officeModels)))
       const dsv41 = officeModels["deepseek-v4.1-flash-1017"]
       add(
         dsv41?.attachment === true && dsv41?.capabilities?.input?.image === true && dsv41?.modalities?.input?.includes("image"),
@@ -137,11 +138,11 @@ export async function runDoctor({
         JSON.stringify({ variants: dsv41?.variants, efforts: dsv41?.capabilities?.efforts }),
       )
       add(
-        officeModels["glm-5.1"]?.variants === undefined
-          && officeModels["glm-5.1"]?.capabilities?.input?.image === false
-          && officeModels["glm-5.3"]?.variants?.none === undefined,
-        "OfficeAce 无档位模型不伪造 variants，GLM-5.3 不提供关闭档",
-        JSON.stringify({ glm51: officeModels["glm-5.1"]?.variants, glm53: officeModels["glm-5.3"]?.variants }),
+        officeModels["glm-5.1"] === undefined
+          && officeModels["glm-5.3"]?.variants?.none === undefined
+          && officeModels["kimi-k3"]?.capabilities?.input?.image === true,
+        "OfficeAce GLM-5.3 不提供关闭档，Kimi-K3 声明图片输入；过时模型已移除",
+        JSON.stringify({ glm51: officeModels["glm-5.1"], glm53: officeModels["glm-5.3"]?.variants }),
       )
       add(Object.values(officeModels).every((m) => m?.limit?.output === undefined), "OfficeAce 静态模型不猜输出上限", "上游无输出来源时不能猜 128K")
       const codeCfg = {}

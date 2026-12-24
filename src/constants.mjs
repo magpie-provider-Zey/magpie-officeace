@@ -101,13 +101,15 @@ export const EXPIRY_LEAD_MS = 10 * 60 * 1000
 export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
 
 /**
- * 未登录时的兜底模型表：只列计费清单里已知真实可用的 7 个 id（2026-10-26 实测）。
+ * 未登录时的兜底模型表：只列 2026-12-24 实发验证可用的 5 个 id（POST /v2/chat/completions 200）。
  *
  * 上下文取公开模型规格（与 magpie 模型库同源），由 `src/model-limits.mjs` 统一归一：
  *   - >= 1,000,000 写 1,000,000（前端显示 1M，不出现 1.0M）；
- *   - < 1,000,000 保留真实值并生成 K tag（`glm-5.1` 202,752 → `203K`）。
+ *   - < 1,000,000 保留真实值并生成 K tag。
  * 上游目录若返回真实 `context_length` / `max_input_tokens`，以目录为准；未知模型不写 limit/tag。
  * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
+ * 2026-12-24 实发核对删除两个过时条目（原 7 个）：`glm-5.1` 回 404 `ModelArts.81009`、
+ * `deepseek-v4-flash-0731` 回 401 `ModelArts.81003`（模型不存在或账号无权），见 `UNAVAILABLE_IDS`。
  * 版本对齐（红线五件套）：
  *   - 公开 id 带真实日期版本：`deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；
  *   - 上游对旧裸 id `deepseek-v4.1-flash` 回 429 `ModelArts.81101`（每分钟 1 次限流），
@@ -138,8 +140,6 @@ export const API_MODEL_IDS = Object.freeze({
 export const FALLBACK_MODELS = {
   "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, image: true, reasoning: true, efforts: ["low", "high", "max"] },
   "deepseek-v4.1-flash-1017": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576, image: true, reasoning: true, efforts: ["none", "low", "high", "max"] },
-  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000, image: false, reasoning: true, efforts: [] },
-  "glm-5.1": { name: "GLM-5.1", context: 202_752, image: false, reasoning: true, efforts: [] },
   "glm-5.2": { name: "GLM-5.2", context: 1_000_000, image: false, reasoning: true, efforts: ["none", "high", "max"] },
   "glm-5.3": { name: "GLM-5.3", context: 1_000_000, image: false, reasoning: true, efforts: ["low", "high", "max"] },
   "kimi-k3": { name: "Kimi-K3", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "high", "max"] },

@@ -752,3 +752,55 @@ test("OfficeAce chat：ModelArts.81101 无 Retry-After 按报文窗口冷却 60 
     globalThis.fetch = realFetch
   }
 })
+
+test("OfficeAce chat：ModelArts.81003（401）与 81009（404）是模型不可用，不续期、不标登录失效、文案带出模型 id", async () => {
+  const realFetch = globalThis.fetch
+  try {
+    // 81003：模型不存在或账号无权，上游回 401 —— 走 chatFetch 的续期分支之前就应识别，不消费 refresh token
+    let renewCalls = 0
+    let seenModel = ""
+    let calls = 0
+    globalThis.fetch = async (url, init) => {
+      calls += 1
+      seenModel = JSON.parse(String(init.body)).model
+      return new Response(
+        JSON.stringify({ error: { code: "ModelArts.81003", message: "The model does not exist or you do not have access to it.", type: "invalid_request_error" }, error_code: "ModelArts.81003" }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      )
+    }
+    const cred = { appKey: "ml81003-key", appSecret: "ml81003-secret", maasBaseUrl: "https://ml81003.example.test" }
+    const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4-flash-0731", messages: [] }) }
+    const res = await chatFetch({ input: "https://ml81003.example.test/v2/chat/completions", init, credential: cred, renew: async () => { renewCalls += 1; return cred } })
+    assert.equal(res.status, 401)
+    assert.equal(calls, 1, "不重发")
+    assert.equal(renewCalls, 0, "模型级 401 不续期、不消费 refresh token")
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "不标登录失效")
+    assert.equal(res.headers.get("x-magpie-error-category"), "model_unavailable")
+    assert.equal(res.headers.get("x-magpie-error-model"), "deepseek-v4-flash-0731")
+    const body = await res.json()
+    assert.match(body.error.message, /模型 deepseek-v4-flash-0731/)
+    assert.match(body.error.message, /ModelArts\.81003/)
+    assert.match(body.error.message, /模型不可用/)
+    assert.equal(body.error.credential_rejected, false)
+    assert.equal(body.error.model, "deepseek-v4-flash-0731")
+    assert.equal(seenModel, "deepseek-v4-flash-0731")
+
+    // 81009：模型名不存在，上游回 404；旧裸 id 别名请求应显示实际发往上游的 1017
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ error: { code: "ModelArts.81009", message: "The model specified by the model parameter in the request does not exist.", type: "NotFound" }, error_code: "ModelArts.81009" }),
+      { status: 404, headers: { "content-type": "application/json" } },
+    )
+    const cred2 = { appKey: "ml81009-key", appSecret: "ml81009-secret", maasBaseUrl: "https://ml81009.example.test" }
+    const init2 = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4.1-flash", messages: [] }) }
+    const res2 = await chatFetch({ input: "https://ml81009.example.test/v2/chat/completions", init: init2, credential: cred2 })
+    assert.equal(res2.status, 404)
+    assert.equal(res2.headers.get("x-magpie-error-category"), "model_unavailable")
+    assert.equal(res2.headers.get("x-magpie-error-model"), "deepseek-v4.1-flash-1017", "报错带出的是实际发往上游的 id")
+    const body2 = await res2.json()
+    assert.match(body2.error.message, /模型 deepseek-v4\.1-flash-1017/)
+    assert.match(body2.error.message, /ModelArts\.81009/)
+    assert.equal(body2.error.model, "deepseek-v4.1-flash-1017")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

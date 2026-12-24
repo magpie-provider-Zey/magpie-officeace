@@ -168,30 +168,51 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
 }
 
 /**
- * 实测**调不通**的注册表占位 id：无论倍率表拿没拿到，一律不进列表。
+ * 实测**调不通**的注册表 id：无论倍率表拿没拿到，一律不进列表。
  *
- * 判据是 `POST /v2/chat/completions` 的**状态码**，不是「名字看着像测试版」：
+ * 判据是 `POST /v2/chat/completions` 的**状态码**，不是「名字看着像测试版」
+ * （2026-12-24 逐个实发核对，当前账号 + 当前网关）：
  *
  * | id | 注册表 | 计费清单 | chat 实测 |
  * |---|---|---|---|
  * | `deepseek-v4.1-flash-1017` | ✅ | ✅ | **200**（2026-12-24 实发；上游真 id，正常计费） |
- * | `deepseek-v4.1-flash-bnt`  | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`** |
- * | `deepseek-v4-pro`          | ✅ | ❌ | **404 同上** |
+ * | `deepseek-v4.1-flash-bnt`  | ✅ | ❌ | **404 `ModelArts.81009`** |
+ * | `deepseek-v4-pro`          | ✅ | ❌ | **404 `ModelArts.81009`** |
+ * | `deepseek-v4-flash-0731`   | ✅ | ✅ | **401 `ModelArts.81003`**（模型不存在或账号无权） |
+ * | `glm-5.1`                  | ❌ | ✅ | **404 `ModelArts.81009`** |
+ * | `glm-5.2-router` / `glm-5.3-router` / `glm-5.2-a3` / `glm-5.2-harmony` | ✅ | ❌ | 404 `ModelArts.81009` |
+ * | `kimi-k3-test-1009` / `kimi-k3.1-pro` / `kimi-k3-1019` | ✅ | ❌ | 404 `ModelArts.81009` |
+ * | `qwen3-32b` / `deepseek-v4.1-flash-qianfan` / `deepseek-v4.1-flash-1017-host` / `deepseek-v4-flash` / `glm-5.3-test` | ✅ | ❌ | 404 `ModelArts.81009` |
  * | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名，可用） |
  *
  * ⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 起回 429 `ModelArts.81101`（每分钟 1 次限流），
  *   所以请求侧用 API_MODEL_IDS 把它映射到上游真 id `deepseek-v4.1-flash-1017`。
  *   旧注释里「raw 1017 必 404」是 2026-12-15 的探测结论，已过时。
+ * ⚠ 名单按「当前账号实发结果」维护：上游恢复或账号开通对应模型后，应从名单移除并重测。
  * ⚠ 换官方直连 `api.modelarts-maas.com` 也救不了：那台要 AK/SK 签名，
  *   Basic 凭据回 400 `ModelArts.81002`。
  *
  * 留着这张表的意义：`liveModels` 在**倍率表不可用**时不做白名单过滤
- * （那是对的，宁可多给也不给零个），但「多给」不能包含**已知必 404** 的 id ——
+ * （那是对的，宁可多给也不给零个），但「多给」不能包含**已知调不通**的 id ——
  * 用户选了它，失败发生在对话时，而不是在选择时。
  */
 export const UNAVAILABLE_IDS = new Set([
   "deepseek-v4.1-flash-bnt",
   "deepseek-v4-pro",
+  "deepseek-v4-flash-0731",
+  "glm-5.1",
+  "glm-5.2-router",
+  "glm-5.3-router",
+  "glm-5.2-a3",
+  "glm-5.2-harmony",
+  "kimi-k3-test-1009",
+  "kimi-k3.1-pro",
+  "kimi-k3-1019",
+  "qwen3-32b",
+  "deepseek-v4.1-flash-qianfan",
+  "deepseek-v4.1-flash-1017-host",
+  "deepseek-v4-flash",
+  "glm-5.3-test",
 ])
 
 function positiveNumber(...values) {

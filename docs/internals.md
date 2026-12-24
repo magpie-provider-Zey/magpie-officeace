@@ -173,32 +173,34 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 ---
 
-## 模型：26 / 9 / 7
+## 模型：26 / 9 / 7（2026-10-26）；28 / 12 / 8（2026-12-24 实发）
 
 三个数字，别混：
 
-| 来源 | 含义 | 实测（2026-10-26） |
-|---|---|---|
-| `GET {maas}/v2/models` | **注册表** —— 连测试版和没开通的一起列 | 26 条 |
-| `GET {SUB}/v1/model-token-rates` | **计费清单** —— 真会扣积分的 | 9 条 |
-| magpie 实际显示 | 交集，再剔掉已知必 404 的 | **7 条** |
+| 来源 | 含义 | 实测（2026-10-26） | 实测（2026-12-24） |
+|---|---|---|---|
+| `GET {maas}/v2/models` | **注册表** —— 连测试版和没开通的一起列 | 26 条（2 条 disabled） | 28 条（2 条 disabled） |
+| `GET {SUB}/v1/model-token-rates` | **计费清单** —— 真会扣积分的 | 9 条 | 12 条 |
+| magpie 实际显示 | 交集，再剔掉已知调不通的 | **7 条** | **8 条**（`kimi-k3.1-pro-highspeed`、`kimi-k3`、`glm-5.2`、`glm-5.3`、`deepseek-v4.1-flash-1017`、`openpangu-2.1-pro`、`glm-5.3-flash`、`deepseek-v4-flash-0731`；最后一条 2026-12-24 实发 401 81003，见 `UNAVAILABLE_IDS`） |
 
-⚠ 直接拿注册表会给出 26 个，其中 19 个选不了 —— **比少给更糟**：
+⚠ 直接拿注册表会给出 26/28 个，其中 19/20 个选不了 —— **比少给更糟**：
 失败发生在对话时，而不是在选择时。OfficeAce 桌面端自己也只显示计费清单里的。
 
-倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进 7 条。
+倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进 7 条（2026-12-24 同样）。
+2026-12-24 实测的交集里 `deepseek-v4-flash-0731` 与 `glm-5.1` 已调不通（401/404），`UNAVAILABLE_IDS` 会拦掉；`glm-5.4` 在目录里但不在计费清单，不进白名单。
 
 ### 能力字段：只写有真实来源的值
 
 上游目录**通常只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
-OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
-（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash-1017` / `kimi-k3` 1,048,576，
+OfficeAce 的 5 个实发可用已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
+（与 magpie 模型库同源）：`deepseek-v4.1-flash-1017` / `kimi-k3` 1,048,576，
 其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
+2026-12-24 实发核对把 `glm-5.1`（404 `ModelArts.81009`）与 `deepseek-v4-flash-0731`（401 `ModelArts.81003`）移出静态表并列入 `UNAVAILABLE_IDS`。
 `src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
 未知模型不写 limit/tag；输出上限不写，不猜 128K。版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017`
 带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 直接是上游真 id `deepseek-v4.1-flash-1017`
 （旧裸 id `deepseek-v4.1-flash` 上游回 429 `ModelArts.81101`，只作请求别名，转发前映射到 1017）；2xx JSON/SSE 的 `model` 归一到请求公开 id；
-显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。映射表在
+显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。映射表在
 `src/constants.mjs` 的 `PUBLIC_MODEL_IDS` / `API_MODEL_IDS`，函数在 `src/models.mjs` 的 `publicModelIdOf` /
 `apiModelIdOf`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` / `reasoning: true` 写。
 
@@ -214,8 +216,6 @@ OfficeAce 每个模型条目同时写顶层 `tool_call` / `toolcall` / `attachme
 |---|---|---|---|
 | `glm-5.3-flash` | 文本、图片 | `low` / `high` / `max`（不可关） | 智谱 GLM-5.3-Flash 官方文档（OfficeAce 网关未逐项实测） |
 | `deepseek-v4.1-flash-1017` | 文本、图片 | `none` / `low` / `high` / `max`（默认 `high`） | 华为云 MaaS 模型列表 + OpenAI 兼容接口（2026-12-15） |
-| `deepseek-v4-flash-0731` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
-| `glm-5.1` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
 | `glm-5.2` | 文本 | `none` / `high` / `max`（默认 `max`） | 华为云 MaaS 接口文档；`low`/`medium`→`high`、`xhigh`→`max`，不重复列别名 |
 | `glm-5.3` | 文本 | `low` / `high` / `max`（不可关） | 华为云 MaaS 接口文档 |
 | `kimi-k3` | 文本、图片 | `low` / `high` / `max`（不可关） | 月之暗面 Kimi K3 官方参数（OfficeAce 网关未逐项实测） |
@@ -254,11 +254,16 @@ CodeArts 全部非 `-vl` 模型按纯文本声明（`attachment:false`、`modali
 | id | 注册表 | 计费清单 | chat 实测 |
 |---|---|---|---|
 | `deepseek-v4.1-flash-1017` | ✅ | ✅ | **200**（2026-12-24 实发；上游真 id，正常计费） |
-| `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 同上** |
-| `deepseek-v4-pro` | ✅ | ❌ | **404 同上** |
+| `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 `ModelArts.81009`** |
+| `deepseek-v4-pro` | ✅ | ❌ | **404 `ModelArts.81009`** |
+| `deepseek-v4-flash-0731` | ✅ | ✅ | **401 `ModelArts.81003`**（模型不存在或账号无权） |
+| `glm-5.1` | ❌ | ✅ | **404 `ModelArts.81009`** |
+| `glm-5.2-router` / `glm-5.3-router` / `glm-5.2-a3` / `glm-5.2-harmony` | ✅ | ❌ | 404 `ModelArts.81009` |
+| `kimi-k3-test-1009` / `kimi-k3.1-pro` / `kimi-k3-1019` | ✅ | ❌ | 404 `ModelArts.81009` |
+| `qwen3-32b` / `deepseek-v4.1-flash-qianfan` / `deepseek-v4.1-flash-1017-host` / `deepseek-v4-flash` / `glm-5.3-test` | ✅ | ❌ | 404 `ModelArts.81009` |
 | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名）|
 
-名单见 `src/models.mjs` 的 `UNAVAILABLE_IDS`，**任何情况下都不列出**。
+名单见 `src/models.mjs` 的 `UNAVAILABLE_IDS`，**任何情况下都不列出**（2026-12-24 逐个实发核对）。
 
 ⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 实发一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`），
 上游真 id `deepseek-v4.1-flash-1017` 才正常 200（plain/流式/带 tools/思考档连发均 200）。旧注释「1017 必 404」是 12-15 的探测结论，已过时；
@@ -500,7 +505,7 @@ m quota
 ```
 注册表目录    ✅ 26 条
 计费清单      ✅ 9 条
-实际显示      ✅ 7 个
+实际显示      ✅ 7 个（2026-12-24：注册表 28、计费 12、实际 8，其中 1 个已 401 被拦）
 积分分桶      ✅ plan 个人体验版，3 个窗口
 签到          ✅ claimed +100（重复调用返回 claimed +0 —— 今天已领取，不重复记账）
 倍率          ✅ 9 条，与界面显示同源
@@ -571,7 +576,8 @@ m quota
   `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
   并按账号记冷却。OfficeAce `chatFetch` 冷却时长取 `Retry-After`，没有则取上游报文窗口（`rateLimitWindowMsOf`：`1 per minute` → 60 秒），都没有默认 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
   冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；`x-magpie-error-hint` 写明等待秒数与「可先切换到其他模型」。
-  非 2xx 的 `error.message` = 上游 `code: message` 单行摘要（`errorExcerptOf`，脱敏、截断 200 字、按词边界）+ 一条中文提示（有分类 hint 用 hint，否则用 `diagnose`），不再把两条中文句子重复拼接。
+  非 2xx 的 `error.message` = `返回 HTTP <状态>（模型 <上游模型 id>）：上游 code: message 单行摘要`（`errorExcerptOf`，脱敏、截断 200 字、按词边界）+ 一条中文提示（有分类 hint 用 hint，否则用 `diagnose`），响应头 `x-magpie-error-model` 与 `error.model` 带出实际发往上游的模型 id，不再把两条中文句子重复拼接。
+- OfficeAce 模型级错误码：`ModelArts.81003`（HTTP 401，模型不存在或账号无权）与 `ModelArts.81009`（HTTP 404，模型名不存在）归 `model_unavailable`；不续期、不算 `credential_rejected`，401/403 时带 `x-magpie-sign-in: kept`（不标登录失效），文案 `模型不可用：这个模型 id 上游不存在或当前账号无权访问；请换一个模型，重新登录解决不了。`。
 - 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
   403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
 - captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。

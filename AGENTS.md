@@ -72,6 +72,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 22 | 续期成功、日志也没有报错，但下一次 `auth.refresh` 还是 `STS5.1806`，只能重新登录 | `client.auth.set` 只认 OpenCode SDK 的形状 **`{ path: { id }, body }`**：`host.js` 的 `makeClient` 用 `opts?.path?.id ?? opts?.id ?? opts?.providerID` 取 key，取不到就**什么都不存、照样回 `{ data: true }`** —— 不抛错、不记日志。扁平 `auth.set({type,access,…})` 等于没存。另：它是 async，失败要 `.catch`，否则 try/catch 拦不住 | CHANGELOG 0.3.8 · `index.mjs` · PR #63 |
 | 23 | 写大文件那一步固定失败：`connection lost mid-reply (ECONNRESET)`，上游状态却是 200、`out=0`、没有 `finish_reason`；从最后一块数据到报错间隔稳定在约 60 s | GLM-5.x 把 `delta.tool_calls` **整段缓冲**到生成完才发，期间连接上一个字节都没有 ⇒ 撞网关约 60 s 空闲超时。`sanitizeUnsupportedParams()` 在**有 tools 且调用方没指定**时加 `tool_stream: true`：实测 600 行最大静默 43.3 s → 1.0 s（67 → 3630 块），整轮还更快。无 tools 不加；调用方设 `false` 不覆盖 | CHANGELOG 0.3.9 · `src/codearts/index.mjs` · issue #54 |
 | 24 | OfficeAce 对话频频 429 `ModelArts.81101`「rate limit 1 per minute」，换账号/等 60 秒都没用 | **别把它当限流**：先看请求体发出去的 `model`。旧裸 id `deepseek-v4.1-flash` 上游一律 429；真 id `deepseek-v4.1-flash-1017` 才 200。`api.id` 必须直接是 1017（`API_MODEL_IDS` 只把旧裸 id 作别名映射到 1017），旧探测结论「1017 必 404」过时 | CHANGELOG r14 · `src/constants.mjs` · `src/models.mjs` |
+| 25 | OfficeAce 某个模型选中就报错：401 `ModelArts.81003`（0731）或 404 `ModelArts.81009`（glm-5.1 等），被误当登录失效 | 先看错误文案/响应头 `x-magpie-error-model` 是哪个 id。静态表只留 2026-12-24 实发 200 的 5 个；`UNAVAILABLE_IDS` 列了 404/401 的 16 个 id；81003/81009 归 `model_unavailable`，不续期不标登录失效。模型表结论要按当前账号实发重核，过时的要删 | CHANGELOG r15 · `src/chat.mjs` · `src/models.mjs` |
 
 ---
 

@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.3.9-local.20261224-r15 — 2026-12-24 OfficeAce id 全量审计：过时模型移出、报错带出模型 id
+
+- 审计（2026-12-24 实发逐个核对，当前账号）：目录 28 条、计费清单 12 条；静态表原 7 条逐个 `POST /v2/chat/completions`（plain + stream）：`glm-5.3-flash`、`deepseek-v4.1-flash-1017`、`glm-5.2`、`glm-5.3`、`kimi-k3` 200；`deepseek-v4-flash-0731` 401 `ModelArts.81003`（模型不存在或账号无权，带/不带 `maas_type: benefit` 都 401）；`glm-5.1` 404 `ModelArts.81009`（模型名不存在，不在目录里）。目录里其余 id（`glm-5.2-router`、`glm-5.3-router`、`glm-5.2-a3`、`glm-5.2-harmony`、`kimi-k3-test-1009`、`kimi-k3.1-pro`、`kimi-k3-1019`、`qwen3-32b`、`deepseek-v4.1-flash-qianfan`、`deepseek-v4.1-flash-1017-host`、`deepseek-v4-flash`、`glm-5.3-test`）全部 404 `ModelArts.81009`；可用的新 id `glm-5.4` / `GLM-5.4`、`openpangu-2.1-pro`、`kimi-k3.1-pro-highspeed` 200（后三个在计费清单/目录里正常列出，`glm-5.4` 无倍率不进白名单）。
+- `src/constants.mjs`：`FALLBACK_MODELS` 从 7 条改为 5 条（移除 `glm-5.1`、`deepseek-v4-flash-0731`）；`glm-5.1` 的 202,752（203K）context 随之消失，其余公开 id 与上游 id 逐条一致（`api.id === 公开 id`）。
+- `src/models.mjs`：`UNAVAILABLE_IDS` 扩为 16 条（补 `deepseek-v4-flash-0731`、`glm-5.1` 与目录里 12 个 404 的 id），注释表按 2026-12-24 实发结果重写。
+- `src/chat.mjs`：新增模型级错误码判定 `ModelArts.81003` / `ModelArts.81009` → 分类 `model_unavailable`；401 的 81003 不再触发续期、不算 `credential_rejected`、带 `x-magpie-sign-in: kept`（不标登录失效）；非 2xx 错误文案与响应头带出实际发往上游的模型 id（`返回 HTTP <状态>（模型 <id>）…`、`x-magpie-error-model`、`error.model`）。
+- 测试：`tests/model-rules.test.mjs` 静态表 5 条、过时 id 不进静态表、`liveModels` 无倍率表时剔除目录里 404 的 id；`tests/r3-hardening.test.mjs` 新增 81003/81009 用例（不续期、不标登录失效、文案与头带模型 id）；全量 478 项通过；`scripts/doctor.mjs` 静态表 5 条与过时模型断言同步，通过 72 失败 0。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261224-r14 — 2026-12-24 修 429 根因：旧裸 id 映射错了；429 文案精简与窗口冷却
 
 - 根因：重做 c761185 把公开 id `deepseek-v4.1-flash-1017` 映射回旧裸 id `deepseek-v4.1-flash` 再发上游；2026-12-24 实发核对，旧裸 id 一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`，连续多次/间隔 60 秒/流式/带 tools/思考档都 429），上游真 id `deepseek-v4.1-flash-1017` 回 200（plain/流式/带 tools/思考档连发均 200）。重做前的 `chatFetch` 请求头、UA、鉴权、请求体逐字一致，差异只在这个 id 映射。

@@ -67,6 +67,18 @@ const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策�
 const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
 const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
 const HINT_CONTENT = "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。"
+const HINT_MODEL_UNAVAILABLE = "模型不可用：这个模型 id 上游不存在或当前账号无权访问；请换一个模型，重新登录解决不了。"
+
+/**
+ * 模型级错误码：`ModelArts.81003`（模型不存在或账号无权，HTTP 401）与
+ * `ModelArts.81009`（模型名不存在，HTTP 404）。它们不是凭据/登录问题：
+ * 不续期、不标记登录失效，文案里带出是哪个模型 id（2026-12-24 实发：0731 回 81003，glm-5.1 回 81009）。
+ */
+const MODEL_UNAVAILABLE_CODE = /ModelArts\.(?:81003|81009)(?:\.|"|$|\b)/i
+
+function isModelUnavailableCode(text) {
+  return MODEL_UNAVAILABLE_CODE.test(String(text ?? ""))
+}
 
 /**
  * 上游在推理开始后的内容拒绝：`InferHub.ModelArts.81011.403`（或短码 `81011`）。
@@ -212,6 +224,7 @@ function officeAceHintOf(status, text = "") {
   const body = String(text ?? "")
   if (CAPTCHA_PATTERN.test(body)) return { category: "captcha_required", hint: HINT_CAPTCHA }
   if (isContentFilterCode(contentRefusalCodeOfText(body))) return { category: "content_filtered", hint: HINT_CONTENT }
+  if (isModelUnavailableCode(body)) return { category: "model_unavailable", hint: HINT_MODEL_UNAVAILABLE }
   if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
   if (status === 403) {
     if (/风控|risk[\s_-]?control|blacklist|黑名单/i.test(body)) return { category: "risk_control", hint: "上游风控拦截（403）：请稍后重试或更换网络出口；不是登录失效。" }
@@ -759,6 +772,8 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
   const requestHeaders = new Headers(init?.headers ?? req?.headers ?? undefined)
   const headerEffort = requestHeaders.get("x-magpie-effort") ?? requestHeaders.get("x-magpie-reasoning-effort") ?? ""
   body = stripPrefix(body, { effort: headerEffort })
+  // 实际发往上游的模型 id（用于报错文案定位是哪个 id 出错）。
+  const upstreamModel = modelOfBody(body) || requestedModel || ""
 
   const target = `${maasBase(credential)}${CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
@@ -823,11 +838,17 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
 
   // `APIG.1009` 是模型网关的 Basic AppKey/AppSecret 被拒，与 OAuth/STS 登录态无关：
   // 拿它去续期只会白消费一次性的 refresh_token（续期后 Basic 指纹不变，重试仍然 401）。
+  // `ModelArts.81003`（模型不存在或账号无权，HTTP 401）是模型级错误，同样不是登录失效，不续期。
   const badAppKeyAtFirst = errorKindOf(finalText) === "bad-app-key"
+  const modelUnavailableAtFirst = errorKindOf(finalText) === "model-unavailable"
+  // 模型级错误码（81003/81009）不是凭据问题，不续期、不算「Basic 凭据被拒」。
+  const credentialRejection = (status, text) =>
+    !isModelUnavailableCode(text) && isBasicCredentialRejection(status, text)
   const shouldRenew =
     renew &&
     !badAppKeyAtFirst &&
-    (finalStatus === 401 || isBasicCredentialRejection(finalStatus, finalText))
+    !modelUnavailableAtFirst &&
+    (finalStatus === 401 || credentialRejection(finalStatus, finalText))
 
   if (shouldRenew) {
     const before = basicAuthFingerprint(credential)
@@ -861,8 +882,13 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
   const headers = {}
   const finalKind = errorKindOf(finalText)
   const refusedCode = contentRefusalCodeOfText(finalText)
+  if (upstreamModel) headers["x-magpie-error-model"] = upstreamModel
   if (finalKind === "bad-app-key") {
     // 宿主对裸 401 会把账号标成需要重新登录；这里明确告诉它登录仍然有效。
+    headers["x-magpie-sign-in"] = "kept"
+  }
+  if (finalKind === "model-unavailable" && (finalStatus === 401 || finalStatus === 403)) {
+    // 模型名/权限问题不是登录失效：别让宿主把账号标成需要重新登录，也别触发续期。
     headers["x-magpie-sign-in"] = "kept"
   }
   if (finalStatus === 429) {
@@ -896,15 +922,18 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
   }
 
   // 一条中文提示就够：有分类 hint 时用 hint，不再把 diagnose 重复拼一遍。
+  // 文案带出模型 id（哪个 id 出的错一眼可见）。
+  const modelTag = upstreamModel ? `（模型 ${upstreamModel}）` : ""
   const diagnosis = info?.hint ? redactText(info.hint) : diagnose(finalStatus, renewal, finalKind)
   return Response.json(
     {
       error: {
         type: "provider_error",
-        message: `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：${errorExcerptOf(finalText, 200)}（${diagnosis}）`,
+        message: `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}${modelTag}：${errorExcerptOf(finalText, 200)}（${diagnosis}）`,
         provider_status: finalStatus,
-        credential_rejected: isBasicCredentialRejection(finalStatus, finalText),
+        credential_rejected: finalKind === "model-unavailable" ? false : credentialRejection(finalStatus, finalText),
         renewal_outcome: renewal,
+        model: upstreamModel || undefined,
       },
     },
     { status: finalStatus >= 400 ? finalStatus : 502, headers },
@@ -918,7 +947,10 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
  * 登录态无关。issue #59 实测：登录刚成功、额度也读得出来，`/v2/models` 照样回它。
  */
 export function errorKindOf(text) {
-  return /APIG\.1009/.test(String(text ?? "")) ? "bad-app-key" : ""
+  const body = String(text ?? "")
+  if (/APIG\.1009/.test(body)) return "bad-app-key"
+  if (isModelUnavailableCode(body)) return "model-unavailable"
+  return ""
 }
 
 function diagnose(status, renewal, kind = "") {
@@ -927,6 +959,7 @@ function diagnose(status, renewal, kind = "") {
   if (kind === "bad-app-key") {
     return "模型密钥（AppKey）被拒，不是登录失效 —— 先确认账户积分/套餐是否还有效，仍有此错再重新登录一次以让云端重新下发密钥"
   }
+  if (kind === "model-unavailable") return HINT_MODEL_UNAVAILABLE
   if (status === 401 || status === 403) {
     if (renewal === "changed") return "续期后仍然是 401，请重新登录"
     if (renewal === "unchanged") return "凭据没变，重试无意义，请重新登录"
