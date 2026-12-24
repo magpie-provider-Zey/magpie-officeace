@@ -117,7 +117,7 @@ test("OfficeAce 静态表：只列 7 个已知可计费模型，上下文归一�
   assert.equal(models["glm-5.3-flash"].limit.context, 1_000_000)
   assert.equal(models["deepseek-v4.1-flash-1017"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
   assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017", "显示名带日期版本 1017")
-  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash", "api.id 保留上游 raw id")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017", "api.id 直接是上游真 id 1017（旧裸 id 上游 429）")
   assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 只作请求别名，不再作为公开条目")
   assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
   assert.equal(models["glm-5.3-flash"].tag, undefined, ">=1M 不写上下文 tag")
@@ -272,7 +272,7 @@ test("OfficeAce stripPrefix：思考档字段归一为 reasoning_effort，无档
     reasoningEffort: "High",
     messages: [],
   })))
-  assert.equal(camel.model, "deepseek-v4.1-flash")
+  assert.equal(camel.model, "deepseek-v4.1-flash-1017")
   assert.equal(camel.reasoning_effort, "high")
   assert.equal("reasoningEffort" in camel, false)
   const header = JSON.parse(stripPrefix(JSON.stringify({ model: "officeace/glm-5.2", messages: [] }), { effort: "MAX" }))
@@ -369,11 +369,12 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
   }
   await withFetch(handler, async () => {
     const models = await plugin.provider.models({}, { auth: authOf(cred) })
-    assert.deepEqual(Object.keys(models).sort(), ["glm-5.3", "kimi-k3"])
+    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.3", "kimi-k3"])
     assert.equal(models["glm-5.3"].rate, 0.18)
     assert.equal(models["glm-5.3"].name, "GLM-5.3")
     assert.equal(models["kimi-k3"].rate, 1)
-    assert.equal(models["deepseek-v4.1-flash-1017"], undefined)
+    assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.1, "上游真 id 1017 在计费清单里，正常列出")
+    assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017")
   })
 
   // 倍率接口失败：回退当前账号原目录（仍剔除已知必 404），不退回静态表
@@ -388,7 +389,7 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
     assert.ok(models["glm-5.3"])
     assert.ok(models["kimi-k3"])
     assert.ok(models["deepseek-v4.1-flash-0930"], "要回退账号原目录，不是静态表")
-    assert.equal(models["deepseek-v4.1-flash-1017"], undefined)
+    assert.ok(models["deepseek-v4.1-flash-1017"], "上游真 id 1017 不再被剔除")
     assert.equal(models["deepseek-v4-pro"], undefined)
     assert.equal(models["glm-5.1"], undefined, "不能回退静态 7 个")
   })
@@ -406,6 +407,7 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
     const models = await plugin.provider.models({}, { auth: authOf(cred) })
     assert.deepEqual(Object.keys(models).sort(), [
       "deepseek-v4.1-flash-0930",
+      "deepseek-v4.1-flash-1017",
       "glm-5.3",
       "kimi-k3",
     ])
@@ -587,14 +589,14 @@ test("officeace 公开 id / api.id / 别名 / 回显映射", () => {
     BASE,
     new Map([["deepseek-v4.1-flash", 0.18]]),
   )
-  assert.deepEqual(Object.keys(models), ["deepseek-v4.1-flash-1017"], "raw deepseek-v4.1-flash 映射成公开 1017；raw 1017 仍剔除")
-  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash")
+  assert.deepEqual(Object.keys(models), ["deepseek-v4.1-flash-1017"], "raw 1017 直接列出；旧 raw deepseek-v4.1-flash 映射到同一公开条目")
+  assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017")
   assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
   assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.18)
   assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 不再作为条目")
 })
 
-test("OfficeAce chatFetch：公开 id 与旧别名都发上游 raw id，回显归一公开 id", async () => {
+test("OfficeAce chatFetch：公开 id 与旧别名都发上游真 id 1017，回显归一公开 id", async () => {
   for (const [requested, expected] of [
     ["officeace/deepseek-v4.1-flash-1017", "officeace/deepseek-v4.1-flash-1017"],
     ["officeace/deepseek-v4.1-flash", "officeace/deepseek-v4.1-flash-1017"],
@@ -616,7 +618,7 @@ test("OfficeAce chatFetch：公开 id 与旧别名都发上游 raw id，回显�
         credential: cred,
       }),
     )
-    assert.equal(sent.model, "deepseek-v4.1-flash", `${requested} 转发前映射回上游 raw id`)
+    assert.equal(sent.model, "deepseek-v4.1-flash-1017", `${requested} 转发前映射回上游真 id 1017（旧裸 id 上游 429）`)
     const body = await res.json()
     assert.equal(body.model, expected, `${requested} 回显为公开 id`)
   }

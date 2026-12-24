@@ -1,6 +1,6 @@
 {
   "name": "magpie-officeace",
-  "version": "0.3.9-local.20261223-r13",
+  "version": "0.3.9-local.20261224-r14",
   "description": "Huawei Cloud for magpie: OfficeAce (果办) and CodeArts (码道) in one package — OAuth sign-in, live models, credit windows, daily check-in, and safe-by-default options.",
   "type": "module",
   "main": "./index.mjs",

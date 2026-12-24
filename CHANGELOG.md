@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.3.9-local.20261224-r14 — 2026-12-24 修 429 根因：旧裸 id 映射错了；429 文案精简与窗口冷却
+
+- 根因：重做 c761185 把公开 id `deepseek-v4.1-flash-1017` 映射回旧裸 id `deepseek-v4.1-flash` 再发上游；2026-12-24 实发核对，旧裸 id 一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`，连续多次/间隔 60 秒/流式/带 tools/思考档都 429），上游真 id `deepseek-v4.1-flash-1017` 回 200（plain/流式/带 tools/思考档连发均 200）。重做前的 `chatFetch` 请求头、UA、鉴权、请求体逐字一致，差异只在这个 id 映射。
+- `src/constants.mjs`：`PUBLIC_MODEL_IDS` 改为 `deepseek-v4.1-flash-1017 → deepseek-v4.1-flash-1017`；`API_MODEL_IDS` 改为别名 `deepseek-v4.1-flash → deepseek-v4.1-flash-1017`；`FALLBACK_MODELS` key 改 `deepseek-v4.1-flash-1017`。
+- `src/models.mjs`：`UNAVAILABLE_IDS` 移除 `deepseek-v4.1-flash-1017`；`publicModelIdOf` 支持旧别名映射到公开 id；`apiModelIdOf` 支持别名到真 id；`liveModels` 用 `apiModelIdOf(id)` 作为 `api.id`（目录里旧裸 id 与 1017 都归到同一公开条目）。
+- `src/chat.mjs`：新增 `rateLimitWindowMsOf`：上游报文 `1 per minute` → 60 秒、`N per second` → `1000/N` 毫秒，作为没有 `Retry-After` 时的冷却时长（优先级：`Retry-After` > 报文窗口 > 60 秒）；新增 `errorExcerptOf`：非 2xx 文案取 JSON `code: message` 单行摘要，脱敏、截断 200 字、按词边界；`error.message` 只带一条中文提示（有分类 hint 用 hint，否则 `diagnose`），不再重复拼「被限流，稍后重试或换账号」+ hint 两句；429 hint 精简为「已限流并暂停该账号约 N 秒，冷却期内请求不再发往上游；稍后会自动恢复，也可以先切换到其他模型。」
+- 不做插件内等待重试、不做排队/节流/多账号轮换（根因修复后上游不再限流；串行限流兜底走冷却，宿主 gateway 对 `retry-after` 自带一次自动重试）。
+- 测试：`tests/model-rules.test.mjs` 同步真 id 1017 断言（静态表 api.id、stripPrefix、provider.models 交集/回退/零交集、公开 id 与旧别名都发 1017、回显归一）；`tests/r3-hardening.test.mjs` 新增 81101 无 Retry-After 按窗口冷却 60 秒、文案简短不重复测试；`scripts/doctor.mjs` api.id 断言同步；全量 367 项通过。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261223-r13 — 2026-12-23 流式中 InferHub.ModelArts.81011.403 按 content_filter 收尾
 
 - `src/codearts/index.mjs`：新增内容拒绝码判定 `isContentFilterCode`（匹配 `InferHub.ModelArts.81011.403`、`ModelArts.81011.403` 与短码 `81011`）；SSE 读流在 `normalizeSseStream` 后经过新增的 `stopOnContentRefusalStream`，推理开始后遇到 81011 事件时发出明确的 `content_filter` 错误帧（type/code/status/category/hint）、`finish_reason: "content_filter"` 的 stop 帧与 `data: [DONE]` 后取消上游 reader，不透传原始 `error_code` 事件，也不再输出拒绝后的事件。

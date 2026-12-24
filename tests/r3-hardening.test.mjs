@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { CodeArtsAuthPlugin, _internal as x } from "../src/codearts/index.mjs"
-import { chatFetch } from "../src/chat.mjs"
+import { chatFetch, rateLimitWindowMsOf } from "../src/chat.mjs"
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-r3-"))
 process.env.MAGPIE_CODEARTS_RECORDS = path.join(scratch, "records.json")
@@ -700,6 +700,54 @@ test("OfficeAce chat：缺 Retry-After 默认冷却 60 秒，连续 429 翻倍�
     const c = await run()
     assert.equal(c.headers.get("retry-after"), "240")
     assert.equal(calls, 3)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("OfficeAce chat：ModelArts.81101 无 Retry-After 按报文窗口冷却 60 秒，文案简短不重复", async () => {
+  const realFetch = globalThis.fetch
+  const cred = { appKey: "ml81101-key", appSecret: "ml81101-secret", maasBaseUrl: "https://ml81101.example.test" }
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4.1-flash-1017", messages: [] }) }
+  const upstream = {
+    error: {
+      code: "ModelArts.81101",
+      message: "The rate limit 1 per minute has been exceeded, or requests have been sent too frequently within a short period.",
+      param: null,
+      type: "TooManyRequests",
+    },
+    error_code: "ModelArts.81101",
+    error_msg: "The rate limit 1 per minute has been exceeded",
+  }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response(JSON.stringify(upstream), { status: 429, headers: { "content-type": "application/json" } })
+  }
+  const clock = 1_800_000_000_000
+  try {
+    assert.equal(rateLimitWindowMsOf(upstream.error.message), 60_000)
+    assert.equal(rateLimitWindowMsOf("rate limit 2 per second"), 1_000)
+    assert.equal(rateLimitWindowMsOf("no window here"), undefined)
+    const res = await chatFetch({ input: "https://ml81101.example.test/v2/chat/completions", init, credential: cred, now: () => clock })
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get("retry-after"), "60", "报文窗口 1 per minute → 冷却 60 秒")
+    assert.equal(res.headers.get("x-magpie-error-category"), "rate_limited")
+    const body = await res.json()
+    const msg = body.error.message
+    assert.match(msg, /ModelArts\.81101/)
+    assert.match(msg, /限流/)
+    assert.equal((msg.match(/限流/g) ?? []).length, 1, "中文提示只出现一次，不与 diagnose 重复")
+    assert.ok(msg.length < 420, `文案应简短，实际 ${msg.length} 字`)
+    assert.ok(!/被限流，稍后重试或换账号/.test(msg), "不再拼旧 diagnose 长句")
+    const hint = decodeURIComponent(res.headers.get("x-magpie-error-hint") ?? "")
+    assert.match(hint, /60 秒/)
+    assert.equal(calls, 1)
+    const blocked = await chatFetch({ input: "https://ml81101.example.test/v2/chat/completions", init, credential: cred, now: () => clock })
+    assert.equal(blocked.status, 429)
+    assert.equal(blocked.headers.get("retry-after"), "60")
+    assert.match((await blocked.json()).error.message, /冷却/)
+    assert.equal(calls, 1, "冷却期内不再请求上游")
   } finally {
     globalThis.fetch = realFetch
   }

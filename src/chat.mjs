@@ -124,15 +124,52 @@ function contentRefusalFrames(code, payload, requestedModel, fallbackId = "") {
     + "data: [DONE]\n\n"
 }
 
+/**
+ * 上游限流报文里的窗口：`1 per minute` / `N per second` 等 → 毫秒；没有返回 undefined。
+ * ModelArts.81101 的报文是「The rate limit 1 per minute has been exceeded」，
+ * 上游不带 Retry-After 时用它决定冷却时长（兜底，根因是模型 id 映射）。
+ */
+export function rateLimitWindowMsOf(text) {
+  const m = /(\d+)\s*(?:requests?\s*)?per\s+(second|minute|hour|day)/i.exec(String(text ?? ""))
+  if (!m) return undefined
+  const n = Number(m[1])
+  const unit = { second: 1_000, minute: 60_000, hour: 3_600_000, day: 86_400_000 }[m[2].toLowerCase()]
+  if (!Number.isFinite(n) || n <= 0 || !unit) return undefined
+  return Math.min(Math.max(unit / n, 1_000), COOLDOWN_MAX_MS)
+}
+
 function rateLimitHintOf(seconds) {
   const secs = Math.max(1, Math.ceil(Number(seconds) || 0))
-  return `OfficeAce 当前限流（429），已暂停该账号约 ${secs} 秒；冷却期内请求不再发往上游，稍后会自动恢复，也可以先切换到其他模型。`
+  return `已限流并暂停该账号约 ${secs} 秒，冷却期内请求不再发往上游；稍后会自动恢复，也可以先切换到其他模型。`
+}
+
+/**
+ * 上游报文的单行摘要：优先 JSON 里的 `code: message`；按词边界截断，避免中文提示
+ * 前面塞一整段重复的英文原文（截断点落在单词中间）。
+ */
+function errorExcerptOf(text, maxLength = 200) {
+  let said = ""
+  try {
+    const parsed = JSON.parse(String(text ?? ""))
+    const err = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed
+    const code = String(err?.code ?? parsed?.error_code ?? "").trim()
+    const msg = String(err?.message ?? parsed?.error_msg ?? parsed?.message ?? "").trim()
+    if (code && msg) said = `${code}: ${msg}`
+    else if (msg) said = msg
+    else if (code) said = code
+  } catch {}
+  const flat = redactText(said || text).replace(/\s+/g, " ").trim()
+  if (flat.length <= maxLength) return flat
+  const cut = flat.slice(0, maxLength)
+  const space = cut.lastIndexOf(" ")
+  return `${space > maxLength * 0.6 ? cut.slice(0, space) : cut}…`
 }
 
 /** 连续 429 在 10 分钟内翻倍冷却，最长 30 分钟；返回本次等待毫秒。 */
-function nextRateLimitCooldownMs(key, retryAfter, nowMs) {
+function nextRateLimitCooldownMs(key, retryAfter, nowMs, upstreamText = "") {
   const headerMs = retryAfterMsOf(retryAfter, nowMs)
-  const base = Math.min(Math.max(headerMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS, 1_000), COOLDOWN_MAX_MS)
+  const windowMs = rateLimitWindowMsOf(upstreamText)
+  const base = Math.min(Math.max(headerMs ?? windowMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS, 1_000), COOLDOWN_MAX_MS)
   const prev = chatCooldowns.get(key)
   const strikes =
     prev && nowMs - prev.lastAt <= COOLDOWN_STRIKE_WINDOW_MS
@@ -829,7 +866,7 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
     headers["x-magpie-sign-in"] = "kept"
   }
   if (finalStatus === 429) {
-    const waitMs = nextRateLimitCooldownMs(cKey, finalHeaders?.get?.("retry-after"), now())
+    const waitMs = nextRateLimitCooldownMs(cKey, finalHeaders?.get?.("retry-after"), now(), finalText)
     const secs = Math.max(1, Math.ceil(waitMs / 1000))
     info = { category: "rate_limited", hint: rateLimitHintOf(secs) }
     headers["retry-after"] = String(secs)
@@ -858,14 +895,13 @@ export async function chatFetch({ input, init, credential, renew, now = Date.now
     )
   }
 
+  // 一条中文提示就够：有分类 hint 时用 hint，不再把 diagnose 重复拼一遍。
+  const diagnosis = info?.hint ? redactText(info.hint) : diagnose(finalStatus, renewal, finalKind)
   return Response.json(
     {
       error: {
         type: "provider_error",
-        message:
-          `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：` +
-          `${redactSummary(finalText, 200)}（${diagnose(finalStatus, renewal, finalKind)}）` +
-          `${info?.hint ? `（${redactText(info.hint)}）` : ""}`,
+        message: `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：${errorExcerptOf(finalText, 200)}（${diagnosis}）`,
         provider_status: finalStatus,
         credential_rejected: isBasicCredentialRejection(finalStatus, finalText),
         renewal_outcome: renewal,

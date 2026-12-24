@@ -192,12 +192,12 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 上游目录**通常只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
 OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
-（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，
+（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash-1017` / `kimi-k3` 1,048,576，
 其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
 `src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
 未知模型不写 limit/tag；输出上限不写，不猜 128K。版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017`
-带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；
-旧 id `deepseek-v4.1-flash` 继续作请求别名；转发前映射回 raw id；2xx JSON/SSE 的 `model` 归一到请求公开 id；
+带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 直接是上游真 id `deepseek-v4.1-flash-1017`
+（旧裸 id `deepseek-v4.1-flash` 上游回 429 `ModelArts.81101`，只作请求别名，转发前映射到 1017）；2xx JSON/SSE 的 `model` 归一到请求公开 id；
 显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。映射表在
 `src/constants.mjs` 的 `PUBLIC_MODEL_IDS` / `API_MODEL_IDS`，函数在 `src/models.mjs` 的 `publicModelIdOf` /
 `apiModelIdOf`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` / `reasoning: true` 写。
@@ -253,15 +253,16 @@ CodeArts 全部非 `-vl` 模型按纯文本声明（`attachment:false`、`modali
 
 | id | 注册表 | 计费清单 | chat 实测 |
 |---|---|---|---|
-| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`**（上游 raw id） |
+| `deepseek-v4.1-flash-1017` | ✅ | ✅ | **200**（2026-12-24 实发；上游真 id，正常计费） |
 | `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4-pro` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名）|
 
 名单见 `src/models.mjs` 的 `UNAVAILABLE_IDS`，**任何情况下都不列出**。
 
-⚠ 1017 带 `maas_type: benefit` 头重试**仍然 404** —— 别照抄 CodeArts 那条
-「0731 缺 benefit 头」的经验，两家不是一个网关。
+⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 实发一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`），
+上游真 id `deepseek-v4.1-flash-1017` 才正常 200（plain/流式/带 tools/思考档连发均 200）。旧注释「1017 必 404」是 12-15 的探测结论，已过时；
+插件请求侧用 `API_MODEL_IDS` 把旧裸 id 映射到 1017。
 ⚠ 换官方直连 `api.modelarts-maas.com` 也救不了：那台要 AK/SK 签名，
 Basic 凭据回 `400 ModelArts.81002`。
 
@@ -553,7 +554,7 @@ m quota
   日期别名如 `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）一律改写为请求的公开模型 id，
   不泄漏 raw id；只有上游/请求值缺失时返回 `null`。流式每个事件、折叠 JSON 与
   `completionFromChunks` 共用该规则；流式事件缺 `model` 时，带 `choices` 的事件也补请求 id。
-- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射回上游 raw id；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 raw `deepseek-v4.1-flash` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
+- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射为上游真 id（旧别名 `deepseek-v4.1-flash` → `deepseek-v4.1-flash-1017`）；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
   跨 chunk、多行 data、CRLF）统一改写为公开 id，并删除旧的 `content-length` / `content-encoding`；
   错误响应保持原样。
 - `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`
@@ -568,8 +569,9 @@ m quota
 
 - `Retry-After`：`retryAfterMsOf` 支持 delta-seconds 与 HTTP-date；非队列 429 原样保留正文，响应头带
   `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
-  并按账号记冷却。OfficeAce `chatFetch` 默认冷却 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
-  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；提示写明等待秒数与「可先切换到其他模型」。
+  并按账号记冷却。OfficeAce `chatFetch` 冷却时长取 `Retry-After`，没有则取上游报文窗口（`rateLimitWindowMsOf`：`1 per minute` → 60 秒），都没有默认 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
+  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；`x-magpie-error-hint` 写明等待秒数与「可先切换到其他模型」。
+  非 2xx 的 `error.message` = 上游 `code: message` 单行摘要（`errorExcerptOf`，脱敏、截断 200 字、按词边界）+ 一条中文提示（有分类 hint 用 hint，否则用 `diagnose`），不再把两条中文句子重复拼接。
 - 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
   403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
 - captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。

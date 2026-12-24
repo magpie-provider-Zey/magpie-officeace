@@ -38,6 +38,9 @@ export function publicModelIdOf(value) {
   for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
     if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return info.id
   }
+  for (const [alias, target] of Object.entries(API_MODEL_IDS)) {
+    if (lower === alias.toLowerCase()) return PUBLIC_MODEL_IDS[target]?.id ?? target
+  }
   return raw
 }
 
@@ -45,13 +48,12 @@ export function publicModelIdOf(value) {
 export function apiModelIdOf(value) {
   const raw = stripOfficeAceModelPrefix(value)
   if (!raw) return ""
-  if (API_MODEL_IDS[raw]) return API_MODEL_IDS[raw]
   const lower = raw.toLowerCase()
   for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
     if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return rawId
   }
-  for (const [publicId, rawId] of Object.entries(API_MODEL_IDS)) {
-    if (lower === publicId.toLowerCase()) return rawId
+  for (const [alias, target] of Object.entries(API_MODEL_IDS)) {
+    if (lower === alias.toLowerCase()) return target
   }
   return raw
 }
@@ -172,13 +174,14 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
  *
  * | id | 注册表 | 计费清单 | chat 实测 |
  * |---|---|---|---|
- * | `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`** |
- * | `deepseek-v4.1-flash-bnt`  | ✅ | ❌ | **404 同上** |
+ * | `deepseek-v4.1-flash-1017` | ✅ | ✅ | **200**（2026-12-24 实发；上游真 id，正常计费） |
+ * | `deepseek-v4.1-flash-bnt`  | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`** |
  * | `deepseek-v4-pro`          | ✅ | ❌ | **404 同上** |
  * | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名，可用） |
  *
- * ⚠ 1017 带 `maas_type: benefit` 头重试**仍然 404** —— 别照抄 CodeArts 那条
- *   「0731 缺 benefit 头」的经验，两家不是一个网关。
+ * ⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 起回 429 `ModelArts.81101`（每分钟 1 次限流），
+ *   所以请求侧用 API_MODEL_IDS 把它映射到上游真 id `deepseek-v4.1-flash-1017`。
+ *   旧注释里「raw 1017 必 404」是 2026-12-15 的探测结论，已过时。
  * ⚠ 换官方直连 `api.modelarts-maas.com` 也救不了：那台要 AK/SK 签名，
  *   Basic 凭据回 400 `ModelArts.81002`。
  *
@@ -187,7 +190,6 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
  * 用户选了它，失败发生在对话时，而不是在选择时。
  */
 export const UNAVAILABLE_IDS = new Set([
-  "deepseek-v4.1-flash-1017",
   "deepseek-v4.1-flash-bnt",
   "deepseek-v4-pro",
 ])
@@ -219,7 +221,8 @@ export function liveModels(rows, baseUrl, rates) {
     // ⚠ 只留有倍率的模型 —— 这是 OfficeAce 桌面端自己的做法
     //
     // /v2/models 是**注册表**，把没上线或不可用的测试版也列出来：
-    //   deepseek-v4.1-flash-1017   → 404 ModelArts.81009 Invalid model
+    //   deepseek-v4.1-flash-1017   → 200（上游真 id，2026-12-24 实发核对）
+    //   deepseek-v4.1-flash        → 旧裸 id，上游回 429 ModelArts.81101，只作请求别名
     //   deepseek-v4.1-flash-bnt    → 404（同上）
     //   deepseek-v4.1-flash-0930   → 200，但上游返回 model="deepseek-v4.1-flash"
     //                                （即路由到主模型，不单独计价）
@@ -234,11 +237,14 @@ export function liveModels(rows, baseUrl, rates) {
 
     const publicId = publicModelIdOf(id)
     if (out[publicId]) continue
+    // 上游 raw id 统一按 apiModelIdOf 归一：目录里即使出现旧裸 id（别名为 1017），
+    // 也只会产出同一个公开条目，api.id 永远是上游真 id。
+    const apiId = apiModelIdOf(id)
     const rawNameValue = fieldValueOf(row, "name")
     const rawName = typeof rawNameValue === "string" && rawNameValue.length > 0 ? rawNameValue : id
-    const mapped = PUBLIC_MODEL_IDS[id]
+    const mapped = PUBLIC_MODEL_IDS[apiId]
     const name = mapped ? mapped.name : officeAceDisplayName(publicId, rawName)
-    const known = FALLBACK_MODELS[id] ?? FALLBACK_MODELS[publicId]
+    const known = FALLBACK_MODELS[apiId] ?? FALLBACK_MODELS[publicId]
     const rate =
       rates?.get?.(id) ??
       fieldValueOf(row, "rate", "cost_coefficient", "costCoefficient") ??
@@ -264,7 +270,7 @@ export function liveModels(rows, baseUrl, rates) {
     const caps = officeAceModelCapabilitiesOf(id)
     const entry = modelEntry({
       id: publicId,
-      apiId: id,
+      apiId,
       name: name || known?.name || publicId,
       baseUrl,
       context,

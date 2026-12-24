@@ -54,7 +54,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 4 | 报 `Failed to parse URL` | `maasBaseUrl` 可能是**不带协议的裸域名**，必须补 `https://`；也可能是空串 → 走回退 | internals 登录 |
 | 5 | 额度 / 签到接口回错、或回空 | 有**三个域**：额度与签到挂在**订阅面**，不是 CLAW 域；打错域就是这条症状 | internals 三个域 |
 | 6 | 列表里有模型，选中就报错 | 平台注册表给 26 个，其中 19 个**选不了** —— 只列真能调的，界面可见 7 个（**比少给更糟**） | internals 模型 26/9/7 |
-| 7 | 某个模型 id 一直 404，换什么头都没用 | `1017` 带 `maas_type: benefit` 重试**仍 404** —— 别照抄 CodeArts 那条路；换官方直连也没用（要 AK/SK 签名） | internals 模型 |
+| 7 | 某个模型 id 一直 404，换什么头都没用 | `1017` 带 `maas_type: benefit` 重试**仍 404** —— 别照抄 CodeArts 那条路；换官方直连也没用（要 AK/SK 签名）；但 2026-12-24 起 1017 实发 200，旧的 12-15 结论过时 | internals 模型 |
 | 8 | 模型名后面多出空白 / 匹配不上 | 上游 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 `trim` | internals 模型 |
 | 9 | 额度条数字不对、或把试用额度当成永久额度 | 额度分**三桶**；`.trial` 后缀桶不带到期时间（不猜、照实显示）；已过期桶标 `aside: true` 收进折叠区 | internals 额度分桶 |
 | 10 | 额度查询一失败，整张卡片空白 | 查询失败**不吞**：带原因抛出，由调用方显示；静默变 0 会被当成空号排到队首 | internals 额度分桶 |
@@ -71,6 +71,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 21 | Responses API 的调用方（Codex 等）发来 `tool_choice: {type:"function",function:{name}}`，码道整轮 400 `InferHub.001001005.400`，还被映射成 502 触发 failover、一次等 1~3 分钟 | 码道 chat 路由**只收字符串形式**的 `tool_choice`；对象形式在 5 个模型上一致被拒。`sanitizeUnsupportedParams()` 把它折成 `"required"`（唯一既被接受、又保住「必须调工具」语义的值：`"auto"` 会不调工具），对象 `function_call` 直接丢弃（上游静默忽略）。转换必须在 `shortenToolNames()` 之后 | CHANGELOG 0.3.7 · `src/codearts/index.mjs` · issue #61 |
 | 22 | 续期成功、日志也没有报错，但下一次 `auth.refresh` 还是 `STS5.1806`，只能重新登录 | `client.auth.set` 只认 OpenCode SDK 的形状 **`{ path: { id }, body }`**：`host.js` 的 `makeClient` 用 `opts?.path?.id ?? opts?.id ?? opts?.providerID` 取 key，取不到就**什么都不存、照样回 `{ data: true }`** —— 不抛错、不记日志。扁平 `auth.set({type,access,…})` 等于没存。另：它是 async，失败要 `.catch`，否则 try/catch 拦不住 | CHANGELOG 0.3.8 · `index.mjs` · PR #63 |
 | 23 | 写大文件那一步固定失败：`connection lost mid-reply (ECONNRESET)`，上游状态却是 200、`out=0`、没有 `finish_reason`；从最后一块数据到报错间隔稳定在约 60 s | GLM-5.x 把 `delta.tool_calls` **整段缓冲**到生成完才发，期间连接上一个字节都没有 ⇒ 撞网关约 60 s 空闲超时。`sanitizeUnsupportedParams()` 在**有 tools 且调用方没指定**时加 `tool_stream: true`：实测 600 行最大静默 43.3 s → 1.0 s（67 → 3630 块），整轮还更快。无 tools 不加；调用方设 `false` 不覆盖 | CHANGELOG 0.3.9 · `src/codearts/index.mjs` · issue #54 |
+| 24 | OfficeAce 对话频频 429 `ModelArts.81101`「rate limit 1 per minute」，换账号/等 60 秒都没用 | **别把它当限流**：先看请求体发出去的 `model`。旧裸 id `deepseek-v4.1-flash` 上游一律 429；真 id `deepseek-v4.1-flash-1017` 才 200。`api.id` 必须直接是 1017（`API_MODEL_IDS` 只把旧裸 id 作别名映射到 1017），旧探测结论「1017 必 404」过时 | CHANGELOG r14 · `src/constants.mjs` · `src/models.mjs` |
 
 ---
 
