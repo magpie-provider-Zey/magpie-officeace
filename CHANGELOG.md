@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.3.9-local.20261227-r17 — 2026-12-27 撤回 kimi-k3.2-flash 钉入；kimi-k3.1-pro 按现场指纹改名
+
+- 撤回 r16 的 `kimi-k3.2-flash` 钉入：华为云上游注册表没有这个模型（2026-12-27 实发 404 `ModelArts.81009`），上游没有就不编。删除 `PINNED_MODEL_IDS`、`PUBLIC_MODEL_IDS` / `FALLBACK_MODELS` 里的 `kimi-k3.2-flash`、`index.mjs` 的放行与零交集排除分支；未登录静态表回到 8 条（2026-12-27 实发可用）。
+- 改名（模型命名标准）：模型实验室 1.1.5 现场指纹（run `aa37b105-5c75-461d-8b39-2af143209c9e`，2026-12-27 00:44，3/3 样本有效，决定 scored）判 `officeace/kimi-k3.1-pro-highspeed` 为 `kimi-k3.1-pro` 52.2%（第二名 `swe-2.1` 34.3%；12-23 旧指纹 `swe-2.1` 79% 不作依据）。`src/constants.mjs`：`PUBLIC_MODEL_IDS["kimi-k3.1-pro-highspeed"]` → 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`；`FALLBACK_MODELS` 同名键显示名同步。`api.id` 保留上游 raw id `kimi-k3.1-pro-highspeed`；旧 id 就是 raw id，继续可请求，转发前都映射到 raw id，2xx 回显归一 `officeace/kimi-k3.1-pro`。
+- 配置迁移：`providers.json` 的 officeace `pickedFrom` 里旧 id `kimi-k3.1-pro-highspeed` 迁为 `kimi-k3.1-pro`；officeace 的 `models` 勾选未含该模型，未改。
+- 指纹跑法：模型实验室只列 magpie 网关目录里勾选的模型（`providers.json` → provider 的 `models`），跑指纹时临时把 `kimi-k3.1-pro-highspeed` 加进 officeace 的 `models`，跑完还原（备份在 `.code/backups/magpie-config/`）。
+- 测试：`tests/model-rules.test.mjs` 静态表 8 条、`kimi-k3.1-pro` 显示名 / `api.id` / 上下文、旧 id 别名转发与回显归一、`kimi-k3.2-flash` 不列（静态表与 liveModels）；全量 483 项通过。`scripts/doctor.mjs` 静态 8 条、改名断言、`kimi-k3.2-flash` 不在表，通过 77 失败 0；`check-ua` 失败 0 警告 2。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧与 `providers.json` 的 `pickedFrom` 迁移，不改 Desktop 模型勾选与凭据。
+
 ## 0.3.9-local.20261227-r16 — 2026-12-27 OfficeAce 模型表补全与额度查询网络错误写成人话
 
 - 模型表（2026-12-27 同一账号目录 28 条逐条实发）：

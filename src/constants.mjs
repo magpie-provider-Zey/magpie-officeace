@@ -105,10 +105,14 @@ export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
  * 显示名必须包含公开 id 的字母数字串（前端 rawId 规则只看这个，不看标点/大小写），
  * 不带厂商前缀，不用 settings 的 modelNames 覆盖顶替。
  * 2026-12-27 核对：这些名字与宿主模型库里显示的、CodeArts 里的同名模型（OpenPangu-2.1-Pro / GLM-5.4）一致。
+ * 2026-12-27 改名：`kimi-k3.1-pro-highspeed`（上游 raw id）→ 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`。
+ * 依据：模型实验室 1.1.5 现场指纹（run aa37b105-5c75-461d-8b39-2af143209c9e，3/3 样本有效，决定 scored）
+ * 判 `kimi-k3.1-pro` 52.2%（第二名 `swe-2.1` 34.3%）；12-23 的旧指纹（swe-2.1 79%）已被这次现场测试取代。
+ * `api.id` 保留上游 raw id；旧公开 id 就是 raw id，两种写法都能请求、转发前都映射到 raw id。
  */
 export const PUBLIC_MODEL_IDS = Object.freeze({
   "deepseek-v4.1-flash-1017": Object.freeze({ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }),
-  "kimi-k3.1-pro-highspeed": Object.freeze({ id: "kimi-k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed" }),
+  "kimi-k3.1-pro-highspeed": Object.freeze({ id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" }),
   "kimi-k3": Object.freeze({ id: "kimi-k3", name: "Kimi K3" }),
   "glm-5.4": Object.freeze({ id: "glm-5.4", name: "GLM-5.4" }),
   "glm-5.2": Object.freeze({ id: "glm-5.2", name: "GLM-5.2" }),
@@ -116,7 +120,6 @@ export const PUBLIC_MODEL_IDS = Object.freeze({
   "glm-5.3-flash": Object.freeze({ id: "glm-5.3-flash", name: "GLM-5.3-Flash" }),
   "openpangu-2.1-pro": Object.freeze({ id: "openpangu-2.1-pro", name: "OpenPangu-2.1-Pro" }),
   "deepseek-v4.1-flash-1214": Object.freeze({ id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214" }),
-  "kimi-k3.2-flash": Object.freeze({ id: "kimi-k3.2-flash", name: "Kimi K3.2 Flash" }),
 })
 /** 请求别名 / 旧公开 id → 上游 raw id（旧裸 id 仍可请求，但上游只认 1017）。 */
 export const API_MODEL_IDS = Object.freeze({
@@ -124,10 +127,9 @@ export const API_MODEL_IDS = Object.freeze({
 })
 
 /**
- * 未登录时的兜底模型表：2026-12-27 实发验证可用的 8 个 id（POST /v2/chat/completions 200，含流式）
- * 外加 1 个指定钉进列表的模型（见 `PINNED_MODEL_IDS`：`kimi-k3.2-flash`，华为云上游暂无、调用回 404
- * `ModelArts.81009`，等上游上架才通）。`deepseek-v4.1-flash-1214` 的规格在 `LIVE_ONLY_MODEL_SPECS`，
- * 只在账号目录启用时列出。
+ * 未登录时的兜底模型表：只列 2026-12-27 实发验证可用的 8 个 id（POST /v2/chat/completions 200，含流式）。
+ * `deepseek-v4.1-flash-1214` 的规格在 `LIVE_ONLY_MODEL_SPECS`，只在账号目录启用时列出；华为云上游
+ * 没有的模型（如 `kimi-k3.2-flash`，404 `ModelArts.81009`）不进表。
  *
  * 上下文取公开模型规格（与 magpie 模型库同源），由 `src/model-limits.mjs` 统一归一：
  *   - >= 1,000,000 写 1,000,000（前端显示 1M，不出现 1.0M）；
@@ -136,8 +138,8 @@ export const API_MODEL_IDS = Object.freeze({
  * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
  * 2026-12-24 实发核对删除两个过时条目（原 7 个）：`glm-5.1` 回 404 `ModelArts.81009`、
  * `deepseek-v4-flash-0731` 回 401 `ModelArts.81003`（模型不存在或账号无权），见 `UNAVAILABLE_IDS`。
- * 2026-12-27 核对补上 3 个实发 200 的模型：`kimi-k3.1-pro-highspeed`（此前缺上下文，前端被宿主
- * 模型库补成 1,048,576 显示 1.0M）、`openpangu-2.1-pro`（此前显示名是小写原始 id）、
+ * 2026-12-27 核对补上 3 个实发 200 的模型：`kimi-k3.1-pro-highspeed`（raw id；公开 id 按现场指纹定为
+ * `kimi-k3.1-pro`，此前缺上下文，前端被宿主模型库补成 1,048,576 显示 1.0M）、`openpangu-2.1-pro`（此前显示名是小写原始 id）、
  * `glm-5.4`（目录里两行 glm-5.4 / GLM-5.4，均 200；不在计费清单所以没倍率，见 `VERIFIED_NO_RATE_IDS`）。
  * 版本对齐（红线五件套）：
  *   - 公开 id 带真实日期版本：`deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；
@@ -157,10 +159,9 @@ export const FALLBACK_MODELS = {
   "glm-5.2": { name: "GLM-5.2", context: 1_000_000, image: false, reasoning: true, efforts: ["none", "high", "max"] },
   "glm-5.3": { name: "GLM-5.3", context: 1_000_000, image: false, reasoning: true, efforts: ["low", "high", "max"] },
   "kimi-k3": { name: "Kimi K3", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "high", "max"] },
-  "kimi-k3.1-pro-highspeed": { name: "Kimi K3.1 Pro Highspeed", context: 1_048_576 },
+  "kimi-k3.1-pro-highspeed": { name: "Kimi K3.1 Pro", context: 1_048_576 },
   "openpangu-2.1-pro": { name: "OpenPangu-2.1-Pro", context: 524_288 },
   "glm-5.4": { name: "GLM-5.4", context: 1_000_000, image: true },
-  "kimi-k3.2-flash": { name: "Kimi K3.2 Flash", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "medium", "high", "xhigh", "max"] },
 }
 
 /**
@@ -181,17 +182,6 @@ export const LIVE_ONLY_MODEL_SPECS = Object.freeze({
     efforts: ["none", "low", "high", "max"],
   }),
 })
-
-/**
- * 指定钉进模型列表的模型（2026-12-27 要求加进插件）。
- *
- * 不按「账号目录 ∩ 计费清单」过滤，也不受账号禁用名单拦截：未登录静态表与登录后列表都列出、
- * 不写倍率；调用能否成功看上游，调不通时按现有 `model_unavailable` 文案带出模型 id。
- *   - `kimi-k3.2-flash`：月之暗面 Kimi 模型，华为云注册表里没有（调用回 404 `ModelArts.81009`）；
- *     规格按 Kimi 官方：1M 上下文、图像输入、思考不可关（low / medium / high / xhigh / max，默认 high）。
- *     等上游上架（或改走别的上游）才有望调通。
- */
-export const PINNED_MODEL_IDS = new Set(["kimi-k3.2-flash"])
 
 /**
  * 推理域基址。

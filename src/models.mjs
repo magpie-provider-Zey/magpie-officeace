@@ -11,7 +11,7 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 
-import { API_MODEL_IDS, FALLBACK_MODELS, LIVE_ONLY_MODEL_SPECS, OFFICIAL_MAAS_BASE, PINNED_MODEL_IDS, PUBLIC_MODEL_IDS } from "./constants.mjs"
+import { API_MODEL_IDS, FALLBACK_MODELS, LIVE_ONLY_MODEL_SPECS, OFFICIAL_MAAS_BASE, PUBLIC_MODEL_IDS } from "./constants.mjs"
 import {
   ensureNameIncludesId,
   fieldValueOf,
@@ -262,9 +262,7 @@ export function liveModels(rows, baseUrl, rates) {
     const id = typeof rawId === "string" ? rawId.trim() : rawId
     if (typeof id !== "string" || id.length === 0) continue
     const publicId = publicModelIdOf(id)
-    // 指定钉入的模型（PINNED_MODEL_IDS）：不走账号目录/计费清单/禁用名单，最后统一补进列表。
-    const pinned = PINNED_MODEL_IDS.has(id) || PINNED_MODEL_IDS.has(publicId)
-    if (!pinned && isExplicitlyDisabledModel(row)) continue
+    if (isExplicitlyDisabledModel(row)) continue
 
     // ⚠ 只留有倍率的模型 —— 这是 OfficeAce 桌面端自己的做法（例外：VERIFIED_NO_RATE_IDS）
     //
@@ -280,10 +278,10 @@ export function liveModels(rows, baseUrl, rates) {
     //
     // rates 为空（接口失败）时不做白名单过滤（宁可多给也不给零个），
     // 但**已知必 404 的 id 任何情况下都不给** —— 见 {@link UNAVAILABLE_IDS}。
-    if (!pinned && UNAVAILABLE_IDS.has(id)) continue
+    if (UNAVAILABLE_IDS.has(id)) continue
     // 倍率表当白名单；VERIFIED_NO_RATE_IDS 是 2026-12-27 实发 200 但计费清单还没收录的 id —— 照样列出，不写倍率。
     // CATALOG_ENABLED_NO_RATE_IDS：账号目录启用就列（不看本账号是否开通，见该集合注释）。
-    if (!pinned && rates && rates.size > 0 && !rates.has(id)
+    if (rates && rates.size > 0 && !rates.has(id)
       && !VERIFIED_NO_RATE_IDS.has(publicId) && !CATALOG_ENABLED_NO_RATE_IDS.has(publicId)) continue
     if (out[publicId]) continue
     // 上游 raw id 统一按 apiModelIdOf 归一：目录里即使出现旧裸 id（别名为 1017），
@@ -329,24 +327,6 @@ export function liveModels(rows, baseUrl, rates) {
       image: caps.image,
       reasoning: caps.reasoning,
       efforts: caps.efforts,
-    })
-    out[entry.id] = entry
-  }
-  // 指定钉入的模型（PINNED_MODEL_IDS）：目录里没有、标 disabled、计费清单没有，都照样补进列表（不写倍率）。
-  for (const pinnedId of PINNED_MODEL_IDS) {
-    const publicId = publicModelIdOf(pinnedId)
-    if (out[publicId]) continue
-    const apiId = apiModelIdOf(pinnedId)
-    const def = FALLBACK_MODELS[pinnedId] ?? FALLBACK_MODELS[apiId] ?? {}
-    const entry = modelEntry({
-      id: publicId,
-      apiId,
-      name: PUBLIC_MODEL_IDS[pinnedId]?.name ?? def.name ?? publicId,
-      baseUrl,
-      context: def.context,
-      image: def.image === true,
-      reasoning: def.reasoning !== false,
-      efforts: def.efforts ?? [],
     })
     out[entry.id] = entry
   }

@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { combineTags, ensureNameIncludesId, idKey, mergeContextTag, modelLimits, stripContextTag } from "../src/model-limits.mjs"
-import { liveModels, modelEntry, staticModels, UNAVAILABLE_IDS } from "../src/models.mjs"
+import { apiModelIdOf, liveModels, modelEntry, staticModels, UNAVAILABLE_IDS } from "../src/models.mjs"
 import { clearTokenRatesCache, fetchCatalog, fetchTokenRates, fetchUsage, readSubscription } from "../src/api.mjs"
 import { chatFetch, modelOfBody, stripPrefix } from "../src/chat.mjs"
 import { OfficeAceAuthPlugin } from "../index.mjs"
@@ -104,9 +104,9 @@ test("combineTags：合并多份已有 tag，去掉上下文 K/M 标记并去重
 
 // ---- OfficeAce 模型表 ------------------------------------------------------
 
-test("OfficeAce 静态表：2026-12-27 实发可用的 8 个 + 钉入的 kimi-k3.2-flash，上下文归一且不猜输出", () => {
+test("OfficeAce 静态表：2026-12-27 实发可用的 8 个，上下文归一且不猜输出", () => {
   const models = staticModels(BASE)
-  assert.equal(Object.keys(models).length, 9)
+  assert.equal(Object.keys(models).length, 8)
   assert.deepEqual(Object.keys(models).sort(), [
     "deepseek-v4.1-flash-1017",
     "glm-5.2",
@@ -114,15 +114,14 @@ test("OfficeAce 静态表：2026-12-27 实发可用的 8 个 + 钉入的 kimi-k3
     "glm-5.3-flash",
     "glm-5.4",
     "kimi-k3",
-    "kimi-k3.1-pro-highspeed",
-    "kimi-k3.2-flash",
+    "kimi-k3.1-pro",
     "openpangu-2.1-pro",
   ])
   for (const [id, entry] of Object.entries(models)) {
     assert.equal(entry.id, id)
     assert.ok(idKey(entry.name).includes(idKey(id)), `${id} 的显示名缺公开 id：${entry.name}`)
     assert.ok(entry.api?.id, `${id} 缺 api.id`)
-    assert.equal(entry.api.id, id, `${id} 的 api.id 应与公开 id 一致`)
+    assert.equal(entry.api.id, apiModelIdOf(id), `${id} 的 api.id 应为上游 raw id`)
     assert.ok(entry.limit?.context > 0, `${id} 应有上下文`)
     assert.equal(entry.limit?.output, undefined, `${id} 不应猜输出上限`)
   }
@@ -133,12 +132,15 @@ test("OfficeAce 静态表：2026-12-27 实发可用的 8 个 + 钉入的 kimi-k3
   assert.equal(models["deepseek-v4.1-flash"], undefined, "旧 id 只作请求别名，不再作为公开条目")
   assert.equal(models["kimi-k3"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
   assert.equal(models["glm-5.3-flash"].tag, undefined, ">=1M 不写上下文 tag")
-  // 2026-12-27：kimi-k3.1-pro-highspeed 补 1M 上下文（此前缺失被宿主库补成 1.0M）、名字带版本；
+  // 2026-12-27：模型实验室 1.1.5 现场指纹判 kimi-k3.1-pro（52.2%，scored）→ 公开 id kimi-k3.1-pro、
+  // 显示名 Kimi K3.1 Pro，api.id 保留上游 raw id kimi-k3.1-pro-highspeed；
   // openpangu-2.1-pro 显示名规整成 OpenPangu-2.1-Pro；glm-5.4 实发 200 进静态表
-  assert.equal(models["kimi-k3.1-pro-highspeed"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000（前端 1M 不出现 1.0M）")
-  assert.equal(models["kimi-k3.1-pro-highspeed"].name, "Kimi K3.1 Pro Highspeed")
-  assert.deepEqual(models["kimi-k3.1-pro-highspeed"].capabilities.efforts, [], "没有来源的思考档不编")
-  assert.equal(models["kimi-k3.1-pro-highspeed"].variants, undefined)
+  assert.equal(models["kimi-k3.1-pro"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000（前端 1M 不出现 1.0M）")
+  assert.equal(models["kimi-k3.1-pro"].name, "Kimi K3.1 Pro")
+  assert.equal(models["kimi-k3.1-pro"].api.id, "kimi-k3.1-pro-highspeed", "api.id 保留上游 raw id")
+  assert.deepEqual(models["kimi-k3.1-pro"].capabilities.efforts, [], "没有来源的思考档不编")
+  assert.equal(models["kimi-k3.1-pro"].variants, undefined)
+  assert.equal(models["kimi-k3.1-pro-highspeed"], undefined, "旧 id 不再作为公开条目，只作请求别名")
   assert.equal(models["openpangu-2.1-pro"].name, "OpenPangu-2.1-Pro")
   assert.equal(models["openpangu-2.1-pro"].limit.context, 524_288)
   assert.equal(models["openpangu-2.1-pro"].tag, "524K")
@@ -147,10 +149,7 @@ test("OfficeAce 静态表：2026-12-27 实发可用的 8 个 + 钉入的 kimi-k3
   assert.equal(models["glm-5.4"].attachment, true, "华为云 MaaS 模型列表（2026-12-23）写明 glm-5.4 支持图像理解")
   assert.deepEqual(models["glm-5.4"].modalities.input, ["text", "image"])
   assert.equal(models["deepseek-v4.1-flash-1214"], undefined, "1214 只在账号目录启用时列出，不进未登录静态表")
-  assert.equal(models["kimi-k3.2-flash"].name, "Kimi K3.2 Flash", "指定钉入的模型")
-  assert.equal(models["kimi-k3.2-flash"].limit.context, 1_000_000, "1,048,576 归一为 1,000,000")
-  assert.equal(models["kimi-k3.2-flash"].attachment, true, "Kimi 官方写 K3.2 Flash 支持图像输入")
-  assert.deepEqual(models["kimi-k3.2-flash"].capabilities.efforts, ["low", "medium", "high", "xhigh", "max"])
+  assert.equal(models["kimi-k3.2-flash"], undefined, "上游注册表没有的模型不编进静态表（2026-12-27 实发 404 ModelArts.81009）")
   // 2026-12-24 实发：glm-5.1 回 404 ModelArts.81009、deepseek-v4-flash-0731 回 401 ModelArts.81003，从静态表剔除
   assert.equal(models["glm-5.1"], undefined, "过时模型 glm-5.1 不再进静态表")
   assert.equal(models["deepseek-v4-flash-0731"], undefined, "过时模型 deepseek-v4-flash-0731 不再进静态表")
@@ -158,7 +157,7 @@ test("OfficeAce 静态表：2026-12-27 实发可用的 8 个 + 钉入的 kimi-k3
   assert.equal(UNAVAILABLE_IDS.has("deepseek-v4.1-flash-1017"), false, "上游真 id 1017 不在不可用名单")
 })
 
-test("OfficeAce liveModels：2026-12-27——glm-5.4 无倍率也列出（GLM-5.4 行不重复），highspeed/openpangu 名字与上下文合规", () => {
+test("OfficeAce liveModels：2026-12-27——glm-5.4 无倍率也列出（GLM-5.4 行不重复），kimi-k3.1-pro/openpangu 名字与上下文合规", () => {
   const rates = new Map([
     ["kimi-k3.1-pro-highspeed", 3.25],
     ["openpangu-2.1-pro", 0.07],
@@ -176,17 +175,19 @@ test("OfficeAce liveModels：2026-12-27——glm-5.4 无倍率也列出（GLM-5.
     BASE,
     rates,
   )
-  assert.deepEqual(Object.keys(models).sort(), ["glm-5.2", "glm-5.4", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash", "openpangu-2.1-pro"])
+  assert.deepEqual(Object.keys(models).sort(), ["glm-5.2", "glm-5.4", "kimi-k3.1-pro", "openpangu-2.1-pro"])
   assert.equal(models["glm-5.4"].rate, undefined, "计费清单没有 glm-5.4：不写倍率、不猜")
   assert.equal(models["glm-5.4"].name, "GLM-5.4")
   assert.equal(models["glm-5.4"].api.id, "glm-5.4")
   assert.equal(models["glm-5.4"].limit.context, 1_000_000)
   assert.equal(models["glm-5.4"].limit.output, 131_072)
   assert.equal(models["GLM-5.4"], undefined, "目录里 GLM-5.4 一行归到同一个公开 id，不重复列出")
-  assert.equal(models["kimi-k3.1-pro-highspeed"].name, "Kimi K3.1 Pro Highspeed")
-  assert.equal(models["kimi-k3.1-pro-highspeed"].limit.context, 1_000_000, "目录缺上下文时用公开规格并归一，前端不出现 1.0M")
-  assert.equal(models["kimi-k3.1-pro-highspeed"].tag, undefined)
-  assert.equal(models["kimi-k3.1-pro-highspeed"].rate, 3.25)
+  assert.equal(models["kimi-k3.1-pro"].name, "Kimi K3.1 Pro")
+  assert.equal(models["kimi-k3.1-pro"].api.id, "kimi-k3.1-pro-highspeed", "公开 id 按现场指纹，api.id 保留上游 raw id")
+  assert.equal(models["kimi-k3.1-pro"].limit.context, 1_000_000, "目录缺上下文时用公开规格并归一，前端不出现 1.0M")
+  assert.equal(models["kimi-k3.1-pro"].tag, undefined)
+  assert.equal(models["kimi-k3.1-pro"].rate, 3.25)
+  assert.equal(models["kimi-k3.1-pro-highspeed"], undefined, "raw id 只作请求别名，不单独成条")
   assert.equal(models["openpangu-2.1-pro"].name, "OpenPangu-2.1-Pro")
   assert.equal(models["openpangu-2.1-pro"].limit.context, 524_288)
   assert.equal(models["openpangu-2.1-pro"].tag, "524K")
@@ -205,7 +206,7 @@ test("OfficeAce liveModels：deepseek-v4.1-flash-1214 按账号目录列出（di
     BASE,
     rates,
   )
-  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1214", "glm-5.3", "kimi-k3.2-flash"])
+  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1214", "glm-5.3"])
   const m = models["deepseek-v4.1-flash-1214"]
   assert.equal(m.name, "DeepSeek V4.1 Flash 1214", "显示名含公开 id 的字母数字串")
   assert.equal(m.api.id, "deepseek-v4.1-flash-1214")
@@ -222,17 +223,11 @@ test("OfficeAce liveModels：deepseek-v4.1-flash-1214 按账号目录列出（di
   assert.equal(noRow["deepseek-v4.1-flash-1214"], undefined, "账号目录没有 1214 时不列（不是钉入模型）")
 })
 
-test("OfficeAce liveModels：kimi-k3.2-flash 指定钉入列表（目录没有/无倍率/标 disabled 都列出，不写倍率）", () => {
+test("OfficeAce liveModels：上游注册表没有的模型不钉入（kimi-k3.2-flash 404 ModelArts.81009 → 不列）", () => {
   const models = liveModels([{ id: "glm-5.3" }], BASE, new Map([["glm-5.3", 0.79]]))
-  assert.deepEqual(Object.keys(models).sort(), ["glm-5.3", "kimi-k3.2-flash"])
-  const m = models["kimi-k3.2-flash"]
-  assert.equal(m.name, "Kimi K3.2 Flash")
-  assert.equal(m.api.id, "kimi-k3.2-flash")
-  assert.equal(m.limit.context, 1_000_000)
-  assert.equal(m.rate, undefined, "上游没有该模型：不写倍率")
-  assert.deepEqual(m.capabilities.efforts, ["low", "medium", "high", "xhigh", "max"])
-  const disabled = liveModels([{ id: "kimi-k3.2-flash", status: "disabled" }], BASE, null)
-  assert.ok(disabled["kimi-k3.2-flash"], "指定钉入，不受账号禁用名单拦截")
+  assert.deepEqual(Object.keys(models).sort(), ["glm-5.3"])
+  const withCatalogRow = liveModels([{ id: "glm-5.3" }, { id: "kimi-k3.2-flash", status: "enabled" }], BASE, new Map([["glm-5.3", 0.79]]))
+  assert.equal(withCatalogRow["kimi-k3.2-flash"], undefined, "计费清单没有它就不列（不再有钉入例外）")
 })
 
 test("fetchUsage/readSubscription：网络失败（status 0）写成人话，不把 HTTP 0 顶到卡片上", async () => {
@@ -267,7 +262,7 @@ test("OfficeAce liveModels：倍率写进 model.rate，名称不拼倍率；真�
     BASE,
     rates,
   )
-  assert.deepEqual(Object.keys(models).sort(), ["big-context", "glm-5.3", "kimi-k3", "kimi-k3.2-flash", "pangu-2.0-pro"])
+  assert.deepEqual(Object.keys(models).sort(), ["big-context", "glm-5.3", "kimi-k3", "pangu-2.0-pro"])
   assert.equal(models["glm-5.3"].rate, 0.18)
   assert.equal(models["glm-5.3"].name, "GLM-5.3")
   assert.equal(models["glm-5.3"].limit.context, 1_000_000, "已知模型缺目录上下文时用公开规格并归一")
@@ -321,10 +316,10 @@ test("OfficeAce liveModels/fetchCatalog：布尔字符串与字段名大小写�
     { id: "off-9", name: "Off 9", disabled: "TRUE" },
   ]
   const live = liveModels(rows, BASE, null)
-  assert.deepEqual(Object.keys(live), ["ok", "kimi-k3.2-flash"], "钉入模型照样在，其余显式禁用/不可用过滤掉")
+  assert.deepEqual(Object.keys(live), ["ok"], "显式禁用/不可用的过滤掉")
   assert.equal(live.ok.name, "OK")
   const liveWithRates = liveModels(rows, BASE, new Map([["ok", 0.5], ["off-3", 0.5]]))
-  assert.deepEqual(Object.keys(liveWithRates), ["ok", "kimi-k3.2-flash"])
+  assert.deepEqual(Object.keys(liveWithRates), ["ok"])
 
   clearTokenRatesCache()
   const handler = async (url) => {
@@ -400,7 +395,7 @@ test("OfficeAce liveModels：目录里出现过时/404 的 id 即使无倍率表
     { id: "deepseek-v4.1-flash-1017", name: "DeepSeek-V4.1-Flash-1017" },
   ]
   const models = liveModels(rows, BASE, null)
-  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.4", "kimi-k3.2-flash"])
+  assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.4"])
   assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017")
   assert.equal(models["glm-5.4"].limit.context, 1_000_000)
 })
@@ -510,7 +505,7 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
   }
   await withFetch(handler, async () => {
     const models = await plugin.provider.models({}, { auth: authOf(cred) })
-    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.3", "kimi-k3", "kimi-k3.2-flash"])
+    assert.deepEqual(Object.keys(models).sort(), ["deepseek-v4.1-flash-1017", "glm-5.3", "kimi-k3"])
     assert.equal(models["glm-5.3"].rate, 0.18)
     assert.equal(models["glm-5.3"].name, "GLM-5.3")
     assert.equal(models["kimi-k3"].rate, 1)
@@ -551,7 +546,6 @@ test("OfficeAce provider.models：有倍率时只留账号交集，倍率写 rat
       "deepseek-v4.1-flash-1017",
       "glm-5.3",
       "kimi-k3",
-      "kimi-k3.2-flash",
     ])
   })
 
@@ -732,7 +726,7 @@ test("officeace 公开 id / api.id / 别名 / 回显映射", () => {
     BASE,
     new Map([["deepseek-v4.1-flash", 0.18]]),
   )
-  assert.deepEqual(Object.keys(models), ["deepseek-v4.1-flash-1017", "kimi-k3.2-flash"], "raw 1017 直接列出；旧 raw deepseek-v4.1-flash 映射到同一公开条目；kimi-k3.2-flash 为钉入模型")
+  assert.deepEqual(Object.keys(models), ["deepseek-v4.1-flash-1017"], "raw 1017 直接列出；旧 raw deepseek-v4.1-flash 映射到同一公开条目")
   assert.equal(models["deepseek-v4.1-flash-1017"].api.id, "deepseek-v4.1-flash-1017")
   assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
   assert.equal(models["deepseek-v4.1-flash-1017"].rate, 0.18)
@@ -762,6 +756,34 @@ test("OfficeAce chatFetch：公开 id 与旧别名都发上游真 id 1017，回�
       }),
     )
     assert.equal(sent.model, "deepseek-v4.1-flash-1017", `${requested} 转发前映射回上游真 id 1017（旧裸 id 上游 429）`)
+    const body = await res.json()
+    assert.equal(body.model, expected, `${requested} 回显为公开 id`)
+  }
+})
+
+test("OfficeAce chatFetch：kimi-k3.1-pro（公开 id）与旧 id kimi-k3.1-pro-highspeed 都发上游 raw id，回显归一公开 id", async () => {
+  for (const [requested, expected] of [
+    ["officeace/kimi-k3.1-pro", "officeace/kimi-k3.1-pro"],
+    ["officeace/kimi-k3.1-pro-highspeed", "officeace/kimi-k3.1-pro"],
+    ["kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"],
+  ]) {
+    let sent = null
+    const handler = async (url, init) => {
+      sent = JSON.parse(String(init.body))
+      return new Response(
+        JSON.stringify({ id: "chatcmpl-2", model: "kimi-k3.1-pro-highspeed", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8", "content-length": "200" } },
+      )
+    }
+    const cred = credOf({ accountId: "echo-kimi", maasBaseUrl: BASE })
+    const res = await withFetch(handler, () =>
+      chatFetch({
+        input: `${BASE}/v2/chat/completions`,
+        init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: requested, messages: [] }) },
+        credential: cred,
+      }),
+    )
+    assert.equal(sent.model, "kimi-k3.1-pro-highspeed", `${requested} 转发前映射回上游 raw id`)
     const body = await res.json()
     assert.equal(body.model, expected, `${requested} 回显为公开 id`)
   }
