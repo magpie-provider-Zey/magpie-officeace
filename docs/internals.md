@@ -5,7 +5,7 @@
 > 这里放的是：协议事实、为什么这么上报、怎么验证、哪些地方故意不做。
 > 每条都尽量带「实测判据」—— 不是推测。
 >
-> 私人仓库，仅限受邀成员使用；非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
+> 独立分支的非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
 
 OfficeAce（华为云 AgentArts / MaaS）做成 magpie 供应商插件：华为云 OAuth（PKCE + DPoP）
 登录、实时模型目录与消费倍率、订阅积分分桶、每日签到，以及 Bearer → Basic 的请求接管。

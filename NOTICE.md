@@ -2,7 +2,7 @@
 
 ## Local maintenance notice
 
-本仓库基于 **MYCF711/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理、第三轮本地加固与 OfficeAce 上下文归一：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；私人仓库，请勿外传或公开分发。
+本仓库基于 **MYCF711/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理、第三轮本地加固与 OfficeAce 上下文归一：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；是基于上游 0.3.9 的独立分支，来源与本地修改见下。
 
 ## 上游与本地修改
 

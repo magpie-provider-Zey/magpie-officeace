@@ -11,14 +11,13 @@
 [![models](https://img.shields.io/badge/models-account%20catalog-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-<sub>私人仓库 · 仅限受邀成员使用 · 基于 <code>MYCF711/magpie-officeace</code> 0.3.9 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
+<sub>非官方 · 独立分支 · 基于 <code>MYCF711/magpie-officeace</code> 0.3.9 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
 
 </div>
 
 ---
 
-> 非官方插件，与华为云、OfficeAce、CodeArts 没有隶属或合作关系。
-> 私人仓库，请勿外传或公开分发。
+> 非官方插件，与华为云、OfficeAce、CodeArts 没有隶属或合作关系。来源与本地修改见 [NOTICE.md](NOTICE.md)。
 
 把 [magpie](https://usemagpie.ai) 接到华为云。主通道是码道 `codearts`（华为云 CodeArts 代码智能体），同一包保留果办 `officeace`（华为云 OfficeAce）。两个 provider 共用一条出站 UA（`src/constants.mjs`）和一套脱敏模块（`src/redact.mjs`）。
 
