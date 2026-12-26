@@ -41,7 +41,7 @@
 //
 // ═══════════════════════════════════════════════════════════════════════
 
-import { EXPIRY_LEAD_MS } from "./src/constants.mjs"
+import { EXPIRY_LEAD_MS, PINNED_MODEL_IDS } from "./src/constants.mjs"
 import { credentialOf, toStored } from "./src/credential.mjs"
 import { accountIdentityOf, phoneField } from "./src/phone.mjs"
 import { beginLogin, refreshOnce } from "./src/login.mjs"
@@ -359,6 +359,11 @@ function filterOfficeAceModels(entries, disabled) {
   if (!entries || typeof entries !== "object" || !disabled || disabled.size === 0) return entries
   const out = {}
   for (const [key, entry] of Object.entries(entries)) {
+    // 指定钉入的模型不受账号禁用名单拦截（能否调通看上游与账号）。
+    if (PINNED_MODEL_IDS.has(key) || PINNED_MODEL_IDS.has(entry?.id) || PINNED_MODEL_IDS.has(entry?.api?.id)) {
+      out[key] = entry
+      continue
+    }
     if (officeAceModelDisabled(disabled, key)) continue
     if (entry?.id !== undefined && officeAceModelDisabled(disabled, entry.id)) continue
     if (entry?.api?.id !== undefined && officeAceModelDisabled(disabled, entry.api.id)) continue
@@ -1031,7 +1036,8 @@ export const OfficeAceAuthPlugin = async (_ctx = {}, options = {}) => {
           const hasRates = Boolean(rates && rates.size > 0)
           // 有倍率表：只留当前账号可计费/可用的交集（已知必 404 的 id 永远剔除）。
           const live = filterOfficeAceModels(liveModels(rows, base, hasRates ? rates : null), disabled)
-          if (Object.keys(live).length > 0) return live
+          // 钉入模型（PINNED_MODEL_IDS）一直在列表里，不能拿它当「交集非空」的证据。
+          if (Object.keys(live).some((key) => !PINNED_MODEL_IDS.has(key))) return live
 
           // 无倍率表 / 零交集：按需求回退「当前账号的原目录」（仍剔除已知必 404），
           // 不再回退未经验证的静态表；只有原目录也空时才用静态表保证非空。

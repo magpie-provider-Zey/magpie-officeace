@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 0.3.9-local.20261227-r16 — 2026-12-27 OfficeAce 模型表补全与额度查询网络错误写成人话
+
+- 模型表（2026-12-27 同一账号目录 28 条逐条实发）：
+  - 新增实发 200 的 `glm-5.4` / `GLM-5.4`（两行都 200，公开 id 统一 `glm-5.4`，`api.id` `glm-5.4`，显示名 `GLM-5.4`，1M 上下文）；华为云 MaaS 模型列表（2026-12-23）写图像理解、深度思考不可关闭 → 声明 `image: true`；计费清单未收录 → `VERIFIED_NO_RATE_IDS` 例外列出、不写倍率。
+  - `kimi-k3.1-pro-highspeed` 补 1M 上下文（1,048,576 归一为 1,000,000），此前缺上下文被宿主模型库补成 1,048,576 导致前端显示 `1.0M`；显示名 `Kimi K3.1 Pro Highspeed`。
+  - `openpangu-2.1-pro` 显示名规整为 `OpenPangu-2.1-Pro`（与码道同名模型一致），524,288 带 `524K` tag。
+  - `deepseek-v4.1-flash-1214` 加公开 id 与 `LIVE_ONLY_MODEL_SPECS`（官方：1M 上下文 / 最大输出 384K / 深度思考可开关 none·low·high·max 默认 high / 图像理解）：不进未登录静态表；账号目录启用即列出（`CATALOG_ENABLED_NO_RATE_IDS` 免计费清单白名单，不按本账号未开通一刀切；本账号目录 `status=disabled`、调用 403 `ModelArts.81004`，列不出）。华为云 MaaS 模型列表与发布公告（2026-12-23）已收录该模型（西南-贵阳一，预置服务）。
+  - 指定钉入 `kimi-k3.2-flash`（`PINNED_MODEL_IDS`）：按 Kimi 官方规格（1M 上下文、图像输入、思考不可关 low/medium/high/xhigh/max 默认 high）写进 `FALLBACK_MODELS` 与 `PUBLIC_MODEL_IDS`，未登录静态表与登录后列表都列出，不受账号目录 / 计费清单 / 禁用名单拦截、不写倍率；华为云注册表没有该模型，调用回 404 `ModelArts.81009`（等上游上架即通）。`index.mjs` 同步：`filterOfficeAceModels` 放行钉入模型，`provider.models` 零交集判定排除钉入模型（否则永不触发原目录回退）。
+  - 复测：`kimi-k3.2-flash` 不在华为云注册表（404 `ModelArts.81009`），华为云官方文档模型列表里也没有（是月之暗面 Kimi 的模型，只在 Kimi 官方与第三方聚合平台出现）；码道侧 `deepseek-v4.1-flash-1214` / `kimi-k3.2-flash` 与瞎编 id 都回 502 `TM.000010051`，无法据此判断。
+- 额度错误文案：`src/api.mjs` 新增 `subscriptionErrorText`，网络失败（status 0，如 DNS 解析失败）写「订阅查询失败：网络连不上（没收到响应）：…」，不再把 `HTTP 0` 顶到卡片上；HTTP 错误仍写「订阅查询失败：HTTP <状态>：…」（脱敏、截 200 字）。
+- 测试：`tests/model-rules.test.mjs` 静态表 9 条（8 实发 + 钉入 kimi-k3.2-flash；glm-5.4 / highspeed / openpangu 名称与上下文、glm-5.4 图像声明）、liveModels 1214 按账号目录列出 / disabled 不进 / 免倍率白名单 / 目录没有不列、kimi-k3.2-flash 钉入、`fetchUsage` / `readSubscription` 网络失败与 503 文案；全量 482 项通过。`scripts/doctor.mjs` 静态 9 条与 4 条新检查，通过 77 失败 0；`check-ua` 失败 0 警告 2。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261224-r15 — 2026-12-24 OfficeAce id 全量审计：过时模型移出、报错带出模型 id
 
 - 审计（2026-12-24 实发逐个核对，当前账号）：目录 28 条、计费清单 12 条；静态表原 7 条逐个 `POST /v2/chat/completions`（plain + stream）：`glm-5.3-flash`、`deepseek-v4.1-flash-1017`、`glm-5.2`、`glm-5.3`、`kimi-k3` 200；`deepseek-v4-flash-0731` 401 `ModelArts.81003`（模型不存在或账号无权，带/不带 `maas_type: benefit` 都 401）；`glm-5.1` 404 `ModelArts.81009`（模型名不存在，不在目录里）。目录里其余 id（`glm-5.2-router`、`glm-5.3-router`、`glm-5.2-a3`、`glm-5.2-harmony`、`kimi-k3-test-1009`、`kimi-k3.1-pro`、`kimi-k3-1019`、`qwen3-32b`、`deepseek-v4.1-flash-qianfan`、`deepseek-v4.1-flash-1017-host`、`deepseek-v4-flash`、`glm-5.3-test`）全部 404 `ModelArts.81009`；可用的新 id `glm-5.4` / `GLM-5.4`、`openpangu-2.1-pro`、`kimi-k3.1-pro-highspeed` 200（后三个在计费清单/目录里正常列出，`glm-5.4` 无倍率不进白名单）。

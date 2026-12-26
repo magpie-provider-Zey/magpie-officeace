@@ -114,7 +114,7 @@ export async function runDoctor({
       const officeCfg = {}
       await office.config(officeCfg)
       const officeModels = officeCfg.provider?.officeace?.models ?? {}
-      add(Object.keys(officeModels).length === 5, "OfficeAce 静态配置 5 个实发可用模型", "静态模型表缺失或数量不符")
+      add(Object.keys(officeModels).length === 9, "OfficeAce 静态配置 8 个实发可用模型 + 钉入的 kimi-k3.2-flash", "静态模型表缺失或数量不符")
       const officeNameOk = Object.values(officeModels).every((m) => {
         const key = (v) => String(v ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "")
         return key(m?.name).includes(key(m?.id))
@@ -122,6 +122,11 @@ export async function runDoctor({
       add(officeNameOk, "OfficeAce 静态模型显示名包含公开 id 字母数字", "显示名会触发 raw id 暴露")
       add(officeModels["glm-5.3"]?.limit?.context === 1_000_000 && officeModels["glm-5.3"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3"]?.limit ?? {}))
       add(officeModels["glm-5.3-flash"]?.limit?.context === 1_000_000 && officeModels["glm-5.3-flash"]?.tag === undefined, "OfficeAce >=1M 归一为 1,000,000 且无上下文 tag", JSON.stringify(officeModels["glm-5.3-flash"] ?? {}))
+      add(officeModels["kimi-k3.1-pro-highspeed"]?.limit?.context === 1_000_000 && officeModels["kimi-k3.1-pro-highspeed"]?.name === "Kimi K3.1 Pro Highspeed", "OfficeAce kimi-k3.1-pro-highspeed 有 1M 上下文（不出现 1.0M）且显示名规范", JSON.stringify(officeModels["kimi-k3.1-pro-highspeed"] ?? {}))
+      add(officeModels["openpangu-2.1-pro"]?.name === "OpenPangu-2.1-Pro" && officeModels["openpangu-2.1-pro"]?.tag === "524K", "OfficeAce openpangu-2.1-pro 显示名规范且带 524K tag", JSON.stringify(officeModels["openpangu-2.1-pro"] ?? {}))
+      add(officeModels["glm-5.4"]?.limit?.context === 1_000_000, "OfficeAce glm-5.4 静态条目带 1M 上下文", JSON.stringify(officeModels["glm-5.4"] ?? {}))
+      add(officeModels["glm-5.4"]?.attachment === true, "OfficeAce glm-5.4 声明图像能力（华为云 MaaS 模型列表 2026-12-23）", JSON.stringify(officeModels["glm-5.4"]?.modalities ?? {}))
+      add(officeModels["kimi-k3.2-flash"]?.limit?.context === 1_000_000 && officeModels["kimi-k3.2-flash"]?.name === "Kimi K3.2 Flash", "OfficeAce kimi-k3.2-flash 钉入静态表且带 1M 上下文", JSON.stringify(officeModels["kimi-k3.2-flash"] ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.limit?.context === 1_000_000, "OfficeAce 1,048,576 归一为 1,000,000（前端显示 1M）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.limit ?? {}))
       add(officeModels["deepseek-v4.1-flash-1017"]?.api?.id === "deepseek-v4.1-flash-1017", "OfficeAce 公开 id 带日期，api.id 直接是上游真 id 1017（旧裸 id 上游 429）", JSON.stringify(officeModels["deepseek-v4.1-flash-1017"]?.api ?? {}))
       add(officeModels["glm-5.1"] === undefined && officeModels["deepseek-v4-flash-0731"] === undefined, "OfficeAce 过时模型（glm-5.1 / 0731）不进静态表", JSON.stringify(Object.keys(officeModels)))

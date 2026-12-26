@@ -247,11 +247,22 @@ export async function fetchCatalog(cred) {
  * ⚠ `.trial` 后缀的 sku **不带到期时间**（试用不过期语义）—— 不猜。
  * ⚠ 查询失败**不吞**：带原因抛出，由调用方显示。
  */
+/**
+ * 订阅面查询失败的文案。
+ * status 0 不是 HTTP 状态码 —— 是 fetch 直接抛错（DNS 解析失败 / 连接断开 / 超时），
+ * 对用户写成人话，别把 `HTTP 0：getaddrinfo ENOTFOUND …` 这种原文顶到卡片上。
+ */
+function subscriptionErrorText(r) {
+  const detail = redactSummary(String(r.text ?? "").trim(), 200)
+  const tail = detail === "" ? "" : `：${detail}`
+  if (r.status === 0) return `订阅查询失败：网络连不上（没收到响应）${tail}`
+  return `订阅查询失败：HTTP ${r.status}${tail}`
+}
+
 export async function fetchUsage(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
   if (!r.ok) {
-    const detail = redactSummary(r.text.trim(), 200)
-    throw new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`)
+    throw new Error(subscriptionErrorText(r))
   }
 
   let j
@@ -387,7 +398,7 @@ export async function fetchUsage(cred) {
 /** 读原始订阅响应（`GET /v1/subscription`），给 trial 判定用。 */
 export async function readSubscription(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
-  if (!r.ok) throw new Error(`订阅查询失败：HTTP ${r.status}${r.text ? `：${redactSummary(r.text.trim(), 200)}` : ""}`)
+  if (!r.ok) throw new Error(subscriptionErrorText(r))
   try {
     return JSON.parse(r.text)
   } catch {

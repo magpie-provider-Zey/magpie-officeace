@@ -11,7 +11,7 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 
-import { API_MODEL_IDS, FALLBACK_MODELS, OFFICIAL_MAAS_BASE, PUBLIC_MODEL_IDS } from "./constants.mjs"
+import { API_MODEL_IDS, FALLBACK_MODELS, LIVE_ONLY_MODEL_SPECS, OFFICIAL_MAAS_BASE, PINNED_MODEL_IDS, PUBLIC_MODEL_IDS } from "./constants.mjs"
 import {
   ensureNameIncludesId,
   fieldValueOf,
@@ -65,7 +65,7 @@ export function apiModelIdOf(value) {
 export function officeAceModelCapabilitiesOf(value) {
   const raw = apiModelIdOf(value)
   const bare = stripOfficeAceModelPrefix(value)
-  const known = FALLBACK_MODELS[raw] ?? FALLBACK_MODELS[bare]
+  const known = FALLBACK_MODELS[raw] ?? FALLBACK_MODELS[bare] ?? LIVE_ONLY_MODEL_SPECS[raw] ?? LIVE_ONLY_MODEL_SPECS[bare]
   return {
     known: Boolean(known),
     image: known?.image === true,
@@ -185,6 +185,13 @@ export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
  * | `qwen3-32b` / `deepseek-v4.1-flash-qianfan` / `deepseek-v4.1-flash-1017-host` / `deepseek-v4-flash` / `glm-5.3-test` | ✅ | ❌ | 404 `ModelArts.81009` |
  * | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名，可用） |
  *
+ * 2026-12-27 复测补充（同一账号）：目录 28 条逐条实发，结果与 12-24 一致；另测
+ * `deepseek-v4.1-flash-1214`（目录里 status=disabled）回 **403 `ModelArts.81004`**
+ * 「模型服务未开通」，`glm.5.2-arkts-spark`（disabled）同样 403 81004；
+ * `kimi-k3.2-flash` 不在目录，回 404 `ModelArts.81009`。这两条都进不了列表（disabled 已被过滤）。
+ * 新增可用：`glm-5.4`（目录里 `glm-5.4` 与 `GLM-5.4` 两行都 200，公开 id 统一 `glm-5.4`），
+ * 不在计费清单，见下面 `VERIFIED_NO_RATE_IDS`。
+ *
  * ⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 起回 429 `ModelArts.81101`（每分钟 1 次限流），
  *   所以请求侧用 API_MODEL_IDS 把它映射到上游真 id `deepseek-v4.1-flash-1017`。
  *   旧注释里「raw 1017 必 404」是 2026-12-15 的探测结论，已过时。
@@ -215,6 +222,23 @@ export const UNAVAILABLE_IDS = new Set([
   "glm-5.3-test",
 ])
 
+/**
+ * 2026-12-27 实发 200（非流式与流式）、但 `/v1/model-token-rates` 计费清单还没有的 id。
+ *
+ * 计费清单没它 ⇒ 不写倍率（不猜）；但它确实是当前账号能用的模型，标准要求「只列当前账号
+ * 真实可用模型」，所以倍率表白名单对它放行。目录里 `glm-5.4` / `GLM-5.4` 两行都 200，
+ * 统一归到公开 id `glm-5.4`（见 PUBLIC_MODEL_IDS）；后续计费清单如果收录它，倍率会自动带上。
+ */
+export const VERIFIED_NO_RATE_IDS = new Set(["glm-5.4"])
+
+/**
+ * 账号目录里启用就列、不要求计费清单有它（不按本账号的开通状态一刀切）：`deepseek-v4.1-flash-1214`。
+ *
+ * 华为云 MaaS 已上线（2026-12-23 模型列表 / 发布公告），本账号目录 `status=disabled`、403 81004
+ * （预置服务未开通）⇒ 本账号列不出；别的账号开通后目录启用即列出，倍率清单有它就用、没有就不写倍率。
+ */
+export const CATALOG_ENABLED_NO_RATE_IDS = new Set(["deepseek-v4.1-flash-1214"])
+
 function positiveNumber(...values) {
   for (const value of values) {
     const n = Number(value)
@@ -237,9 +261,12 @@ export function liveModels(rows, baseUrl, rates) {
     const rawId = typeof row === "string" ? row : (fieldValueOf(row, "id") ?? row?.id)
     const id = typeof rawId === "string" ? rawId.trim() : rawId
     if (typeof id !== "string" || id.length === 0) continue
-    if (isExplicitlyDisabledModel(row)) continue
+    const publicId = publicModelIdOf(id)
+    // 指定钉入的模型（PINNED_MODEL_IDS）：不走账号目录/计费清单/禁用名单，最后统一补进列表。
+    const pinned = PINNED_MODEL_IDS.has(id) || PINNED_MODEL_IDS.has(publicId)
+    if (!pinned && isExplicitlyDisabledModel(row)) continue
 
-    // ⚠ 只留有倍率的模型 —— 这是 OfficeAce 桌面端自己的做法
+    // ⚠ 只留有倍率的模型 —— 这是 OfficeAce 桌面端自己的做法（例外：VERIFIED_NO_RATE_IDS）
     //
     // /v2/models 是**注册表**，把没上线或不可用的测试版也列出来：
     //   deepseek-v4.1-flash-1017   → 200（上游真 id，2026-12-24 实发核对）
@@ -253,10 +280,11 @@ export function liveModels(rows, baseUrl, rates) {
     //
     // rates 为空（接口失败）时不做白名单过滤（宁可多给也不给零个），
     // 但**已知必 404 的 id 任何情况下都不给** —— 见 {@link UNAVAILABLE_IDS}。
-    if (UNAVAILABLE_IDS.has(id)) continue
-    if (rates && rates.size > 0 && !rates.has(id)) continue
-
-    const publicId = publicModelIdOf(id)
+    if (!pinned && UNAVAILABLE_IDS.has(id)) continue
+    // 倍率表当白名单；VERIFIED_NO_RATE_IDS 是 2026-12-27 实发 200 但计费清单还没收录的 id —— 照样列出，不写倍率。
+    // CATALOG_ENABLED_NO_RATE_IDS：账号目录启用就列（不看本账号是否开通，见该集合注释）。
+    if (!pinned && rates && rates.size > 0 && !rates.has(id)
+      && !VERIFIED_NO_RATE_IDS.has(publicId) && !CATALOG_ENABLED_NO_RATE_IDS.has(publicId)) continue
     if (out[publicId]) continue
     // 上游 raw id 统一按 apiModelIdOf 归一：目录里即使出现旧裸 id（别名为 1017），
     // 也只会产出同一个公开条目，api.id 永远是上游真 id。
@@ -265,7 +293,7 @@ export function liveModels(rows, baseUrl, rates) {
     const rawName = typeof rawNameValue === "string" && rawNameValue.length > 0 ? rawNameValue : id
     const mapped = PUBLIC_MODEL_IDS[apiId]
     const name = mapped ? mapped.name : officeAceDisplayName(publicId, rawName)
-    const known = FALLBACK_MODELS[apiId] ?? FALLBACK_MODELS[publicId]
+    const known = FALLBACK_MODELS[apiId] ?? FALLBACK_MODELS[publicId] ?? LIVE_ONLY_MODEL_SPECS[apiId] ?? LIVE_ONLY_MODEL_SPECS[publicId]
     const rate =
       rates?.get?.(id) ??
       fieldValueOf(row, "rate", "cost_coefficient", "costCoefficient") ??
@@ -301,6 +329,24 @@ export function liveModels(rows, baseUrl, rates) {
       image: caps.image,
       reasoning: caps.reasoning,
       efforts: caps.efforts,
+    })
+    out[entry.id] = entry
+  }
+  // 指定钉入的模型（PINNED_MODEL_IDS）：目录里没有、标 disabled、计费清单没有，都照样补进列表（不写倍率）。
+  for (const pinnedId of PINNED_MODEL_IDS) {
+    const publicId = publicModelIdOf(pinnedId)
+    if (out[publicId]) continue
+    const apiId = apiModelIdOf(pinnedId)
+    const def = FALLBACK_MODELS[pinnedId] ?? FALLBACK_MODELS[apiId] ?? {}
+    const entry = modelEntry({
+      id: publicId,
+      apiId,
+      name: PUBLIC_MODEL_IDS[pinnedId]?.name ?? def.name ?? publicId,
+      baseUrl,
+      context: def.context,
+      image: def.image === true,
+      reasoning: def.reasoning !== false,
+      efforts: def.efforts ?? [],
     })
     out[entry.id] = entry
   }
