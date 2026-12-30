@@ -418,10 +418,74 @@ test("assistant turns with tool calls are kept even when content is empty", () =
     { role: "tool", tool_call_id: "c1", content: "ok" },
     { role: "assistant", content: null, function_call: { name: "read", arguments: "{}" } },
   ]
-  const out = x.prepareChatBody({ model: "deepseek-v4.1-flash", messages })
+  const out = x.prepareChatBody({ model: "glm-5.3", messages })
   assert.deepEqual(out.body.messages.map((m) => m.role), ["user", "assistant", "tool", "assistant"])
   assert.equal(out.body.messages[1].tool_calls.length, 1)
   assert.equal(out.body.messages[3].function_call.name, "read")
+})
+
+// ---- native tool_calls in the history: GLM takes it, the rest get the text shape ----
+// (measured 2026-12-30: deepseek-v4.1-flash-1017 / kimi-k3.1-pro answer 400 to a
+// properly paired assistant(tool_calls) + tool message; the same call written as
+// `<tool_call>{"name":…,"arguments":…}</tool_call>` in the assistant text and the
+// tool reply left as role tool answers 200; glm-5.3 / glm-5.4 take the native form.)
+
+test("non-GLM models get the assistant tool_calls folded into text and tool replies as user text", () => {
+  const messages = [
+    { role: "user", content: "read README" },
+    { role: "assistant", content: "reading", tool_calls: [{ id: "call_1", type: "function", function: { name: "Read", arguments: "{\"path\":\"README.md\"}" } }] },
+    { role: "tool", tool_call_id: "call_1", content: "file contents" },
+    { role: "user", content: "ok only" },
+  ]
+  for (const model of ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro"]) {
+    const out = x.prepareChatBody({ model, messages })
+    const assistant = out.body.messages[1]
+    assert.equal("tool_calls" in assistant, false)
+    assert.equal(assistant.role, "assistant")
+    assert.equal(assistant.content, "reading\n<tool_call>\n{\"name\":\"Read\",\"arguments\":{\"path\":\"README.md\"}}\n</tool_call>")
+    // role tool stays refused without a native call before it, so the reply
+    // rides as the next user turn and joins the user message that follows
+    assert.deepEqual(out.body.messages.map((m) => m.role), ["user", "assistant", "user"])
+    assert.equal(out.body.messages[2].content, "file contents\n\nok only")
+    assert.equal("tool_call_id" in out.body.messages[2], false)
+    // the caller's own message is never mutated
+    assert.equal(messages[1].tool_calls.length, 1)
+    assert.equal(messages[2].role, "tool")
+  }
+})
+
+test("several tool calls become several text blocks, arguments unparsable stay a string", () => {
+  const messages = [
+    { role: "user", content: "go" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "Read", arguments: "{\"path\":\"a\"}" } },
+        { id: "c2", type: "function", function: { name: "Bash", arguments: "not json" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "c1", content: "a" },
+    { role: "tool", tool_call_id: "c2", content: "b" },
+  ]
+  const out = x.prepareChatBody({ model: "deepseek-v4.1-flash-1017", messages })
+  assert.equal(out.body.messages[1].content,
+    "<tool_call>\n{\"name\":\"Read\",\"arguments\":{\"path\":\"a\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"Bash\",\"arguments\":\"not json\"}\n</tool_call>")
+  assert.deepEqual(out.body.messages.map((m) => m.role), ["user", "assistant", "user"])
+  assert.equal(out.body.messages[2].content, "a\n\nb")
+})
+
+test("GLM models keep native tool_calls in the history", () => {
+  const messages = [
+    { role: "user", content: "read" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: "ok" },
+  ]
+  for (const model of ["glm-5.3", "glm-5.4", "GLM-5.2"]) {
+    const { body } = x.prepareChatBody({ model, messages })
+    assert.equal(body.messages[1].tool_calls.length, 1)
+    assert.equal(body.messages[1].content, "")
+  }
 })
 
 test("content parts are concatenated, not stringified", () => {

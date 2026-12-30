@@ -371,6 +371,20 @@ A 账号的计费清单、`keepStale` 旧表都不会被 B 账号复用；失败
 `tool_calls` / `function_call` 的 assistant **永不合并** —— 它们靠 `tool_call_id` 配对，
 拆开就成孤儿。合并是**无损**的：调用方说的每个字都还在，变的只是它被读成几个轮次。
 
+### 工具历史：非 GLM 模型不认原生 `tool_calls`（2026-12-30 实测）
+
+码道 `/api/v1` 上同一段成对历史（assistant `tool_calls` + role `tool` 回复）按模型不同：
+`glm-5.3` / `glm-5.4` 回 200；`deepseek-v4.1-flash-1017` 回 400 `InferHub.ModelArts.81001.400`
+`Invalid messages at index N. Messages with role 'tool' must be a response to a preceding
+message with 'tool_calls'`（单对也 400）；`kimi-k3.1-pro` 回 400 `Invalid request: tool_call_id
+is not found`。把调用写进 assistant 正文（`<tool_call>{"name":…,"arguments":…}</tool_call>`，
+模型自己输出的形状）、去掉 `tool_calls` 字段后，tool 回复若还留 role `tool`，网关仍回同一句
+400（role `tool` 只认紧跟在带原生 `tool_calls` 的 assistant 之后）；tool 回复转成 user 文本
+（与后一条 user 消息合并）后 deepseek 与 kimi 都 200，且模型读得到结果（单调用、并行两调用
+都测）。⇒ `textualizeToolCallsForModel`：非 GLM 模型把 assistant 的 `tool_calls` 折成文本、
+把 role `tool` 回复改成 role `user`（去掉 `tool_call_id` / `name`），GLM 保持原生。
+officeace 网关三款模型都收原生形状，不折。
+
 为什么容易踩：每轮重注入上下文的 agent（DSH 就是）第一轮之后就是
 `developer + user(系统提醒) + user(用户输入)` 的形状，第二条 user 必然相邻。
 0.3.1 修的是「快照折叠成空回答导致下一轮多出一条 user」，那是**症状**；0.3.2 修的是轮次本身。

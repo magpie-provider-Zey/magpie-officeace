@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.3.9-local.20261230-r18 — 2026-12-30 码道非 GLM 模型的工具历史折成文本（修带工具的会话连续 400）
+
+- 现象：Claude Desktop 的长会话经 `group/auto-deepseek-v4-1-flash` 落到 `codearts/deepseek-v4.1-flash-1017` 后每轮 400 `InferHub.ModelArts.81001.400`：`Invalid messages at index 5. Messages with role 'tool' must be a response to a preceding message with 'tool_calls'`；请求是 `/v1/messages` 转 `/v1/chat/completions`，历史里有并行的工具调用（assistant `tool_calls` + role `tool` 回复）。
+- 实测（2026-12-30，经 3426 小体请求，逐模型）：同一段成对工具历史上 `glm-5.3`、`glm-5.4` 回 200；`deepseek-v4.1-flash-1017` 回上述 400（单对也 400），`kimi-k3.1-pro` 回 400 `Invalid request: tool_call_id is not found`；officeace 的 `deepseek-v4.1-flash-1017` / `kimi-k3.1-pro` / `glm-5.4` 全部 200。把工具调用写进 assistant 正文（`<tool_call>{"name":…,"arguments":…}</tool_call>`，模型自己输出的形状）、去掉 `tool_calls` 字段后，若 tool 回复还留 role `tool`，网关仍回同一句 400（role `tool` 只认紧跟在带原生 `tool_calls` 的 assistant 之后）；tool 回复转成 user 文本（与后一条 user 合并）后 deepseek 与 kimi 都 200，且模型能从结果里答出内容（单调用与并行两调用都测）。
+- `src/codearts/index.mjs`：新增 `textualizeToolCallsForModel`，在 `prepareChatBody` 的 `dropEmptyAssistantMessages` 之后、`mergeConsecutiveTurns` 之前执行；非 GLM 模型（模型 id 不以 `glm` 开头）把 assistant 的 `tool_calls` 折成文本块并删字段（参数能解析就写对象、不能就保留字符串），把 role `tool` 回复改成 role `user`（内容原样保留，去掉 `tool_call_id` / `name`）；GLM 模型保持原生 `tool_calls` 与 role `tool`。调用方消息不被修改。
+- 测试：`tests/codearts.test.mjs` 新增三条（非 GLM 折叠与 tool 回复转 user、多个调用与不可解析参数、GLM 保留原生）；全量 486 项通过，`scripts/doctor.mjs` 通过 77 失败 0。
+- 文档：`docs/internals.md` 补轮次形状一节的码道工具历史实测。
+
 ## 0.3.9-local.20261227-r17 — 2026-12-27 撤回 kimi-k3.2-flash 钉入；kimi-k3.1-pro 按现场指纹改名
 
 - 撤回 r16 的 `kimi-k3.2-flash` 钉入：华为云上游注册表没有这个模型（2026-12-27 实发 404 `ModelArts.81009`），上游没有就不编。删除 `PINNED_MODEL_IDS`、`PUBLIC_MODEL_IDS` / `FALLBACK_MODELS` 里的 `kimi-k3.2-flash`、`index.mjs` 的放行与零交集排除分支；未登录静态表回到 8 条（2026-12-27 实发可用）。

@@ -1030,6 +1030,10 @@ function prepareChatBody(parsed, { thinking = true, effort } = {}) {
   // after a rebuild; drop them before the turn order is joined.
   const cleaned = dropEmptyAssistantMessages(body)
   if (cleaned) body.messages = cleaned
+  // Some CodeArts models refuse native `tool_calls` in the history (see
+  // textualizeToolCallsForModel); the call goes into the assistant text then.
+  const textual = textualizeToolCallsForModel(body)
+  if (textual) body.messages = textual
   // Before anything is signed: the gateway refuses the turn order itself, so
   // a caller that talks in several user messages in a row never gets an answer.
   const turns = mergeConsecutiveTurns(body)
@@ -1173,6 +1177,86 @@ function joinableTurn(a, b) {
 function hasCalls(message) {
   const calls = message.tool_calls ?? message.function_call
   return Array.isArray(calls) ? calls.length > 0 : calls != null
+}
+
+/**
+ * CodeArts refuses an assistant turn that carries native `tool_calls` on some
+ * models, while the same call written as text is taken (measured 2026-12-30 on
+ * the /api/v1 chat route, small bodies):
+ *   - `deepseek-v4.1-flash-1017`: 400 InferHub.ModelArts.81001.400 "Invalid
+ *     messages at index N. Messages with role 'tool' must be a response to a
+ *     preceding message with 'tool_calls'" — even for one properly paired
+ *     assistant(tool_calls) + tool message; the same body on `glm-5.3` /
+ *     `glm-5.4` answers 200;
+ *   - `kimi-k3.1-pro`: 400 InferHub.ModelArts.81001.400 "Invalid request:
+ *     tool_call_id is not found" for the same body;
+ *   - (officeace's gateway takes the native shape for all of its models.)
+ * The same history with each call written into the assistant text as
+ * `<tool_call>{"name":…,"arguments":…}</tool_call>` — the markup those models
+ * write themselves — answers 200, and the model reads the result back
+ * (deepseek answered from the tool result in the probe). A `role: "tool"`
+ * message only passes right after an assistant that keeps native
+ * `tool_calls`, so with the calls folded the replies go as user text too (the
+ * gateway still answers 400 "…role 'tool' must be a response to a preceding
+ * message with 'tool_calls'" otherwise — seen on the real request through
+ * magpie). So for non-GLM models rewrite each assistant `tool_calls` turn
+ * into that text and drop the field, and turn each `tool` reply into a user
+ * message (its content kept as it is, id and name dropped; the turn merge
+ * then joins it with the user message after it). Nothing the caller said is
+ * lost (name and arguments move verbatim, as JSON, into the content). GLM
+ * models keep the native shape (`glm-5.3` / `glm-5.4` took it). Returns the
+ * new list, or null when there is nothing to change.
+ */
+function textualizeToolCallsForModel(body) {
+  const messages = body.messages
+  if (!Array.isArray(messages) || messages.length === 0) return null
+  if (/^glm/i.test(String(body.model ?? ""))) return null
+  let touched = false
+  const out = []
+  for (const message of messages) {
+    if (message && message.role === "tool") {
+      // A tool reply is accepted only right after an assistant with native
+      // `tool_calls`, which is gone above: hand its content over as the next
+      // user turn instead (content kept; the id and name are dropped).
+      const { tool_call_id: _id, name: _name, ...rest } = message
+      out.push({ ...rest, role: "user" })
+      touched = true
+      continue
+    }
+    if (!message || message.role !== "assistant" || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) {
+      out.push(message)
+      continue
+    }
+    const blocks = message.tool_calls.map((call) => {
+      const fn = asRecord(call?.function ?? call)
+      const name = typeof fn.name === "string" ? fn.name : ""
+      let args = fn.arguments
+      if (typeof args === "string") {
+        try {
+          args = JSON.parse(args)
+        } catch {
+          /* keep the raw string */
+        }
+      }
+      return `<tool_call>\n${JSON.stringify({ name, arguments: args ?? {} })}\n</tool_call>`
+    })
+    const text = contentText(message.content)
+    const next = { ...message, content: [text, ...blocks].filter((s) => s.length > 0).join("\n") }
+    delete next.tool_calls
+    out.push(next)
+    touched = true
+  }
+  return touched ? out : null
+}
+
+/** The text of a message content: a string as it is, parts joined by newlines. */
+function contentText(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+    .filter((s) => s.length > 0)
+    .join("\n")
 }
 
 function joinableContent(content) {
