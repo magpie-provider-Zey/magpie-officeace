@@ -385,6 +385,17 @@ is not found`。把调用写进 assistant 正文（`<tool_call>{"name":…,"argu
 把 role `tool` 回复改成 role `user`（去掉 `tool_call_id` / `name`），GLM 保持原生。
 officeace 网关三款模型都收原生形状，不折。
 
+### 正文工具调用：`<tool_call>{json}</tool_call>` 的坏引号（2027-01-01 实测）
+
+码道 deepseek 把工具调用写成正文文本 `<tool_call>{"name":…,"arguments":…}</tool_call>`
+（Hermes 式），magpie 自己的文本工具调用救援会把它转成真调用（id `call_text_N`；2027-01-01
+magpie-baizhi 会话当天成功 41 次）。这次 JSON 里 `-WorkingDirectory "E:\…"` 的引号没转义，
+`JSON.parse` 在 position 371 失败，救援读不出调用，正文原样回到桌面端，会话停在文本上。
+⇒ 插件响应侧修复链加 `toolCallJsonToValid`（`escapeRawQuotesInJson` 把字符串里未转义的
+引号补成 `\"` 再解析；解析成功且名称不变时原样不动；名称能经 `fix` 解析到 offered 工具时
+按工具名重写；仍解析不了的原样保留），接在 `fixDsmlCompletion` / `fixDsmlInStream` 里
+`toolCallFnToDsml` 之后、`xmlCallToDsml` 之前。
+
 为什么容易踩：每轮重注入上下文的 agent（DSH 就是）第一轮之后就是
 `developer + user(系统提醒) + user(用户输入)` 的形状，第二条 user 必然相邻。
 0.3.1 修的是「快照折叠成空回答导致下一轮多出一条 user」，那是**症状**；0.3.2 修的是轮次本身。

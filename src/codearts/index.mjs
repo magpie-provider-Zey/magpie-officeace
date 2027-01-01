@@ -1720,6 +1720,81 @@ function toolCallFnToDsml(text, fix, seen = null) {
 }
 
 /**
+ * DeepSeek on CodeArts writes its call into the text as Hermes' block:
+ *   <tool_call>{"name":"PowerShell","arguments":{…}}</tool_call>
+ * (the shape magpie's own text-call rescue reads; measured 2026-12-30).
+ * The arguments are often a shell command full of quotes, and the model at
+ * times forgets to escape some of them (2027-01-01, magpie-baizhi session:
+ * `-WorkingDirectory "E:\…"` came out with raw quotes). The JSON then fails
+ * to parse, the rescue reads no call, the reply ends as plain text and the
+ * session sits there until the user says 继续. Escape the raw quotes inside
+ * the block's strings and hand the block back valid so the same rescue
+ * reads it. A block that already parses is left byte for byte unless its
+ * name resolves to an offered tool under another spelling; one that still
+ * doesn't parse is left as it was.
+ */
+function escapeRawQuotesInJson(json) {
+  let out = ""
+  let inString = false
+  for (let i = 0; i < json.length; i++) {
+    const ch = json[i]
+    if (!inString) {
+      out += ch
+      if (ch === '"') inString = true
+      continue
+    }
+    if (ch === "\\") {
+      out += ch + (json[i + 1] ?? "")
+      i++
+      continue
+    }
+    if (ch === '"') {
+      // a closing quote is followed by punctuation or the end; anything
+      // else is a quote the model wrote raw inside the string
+      let j = i + 1
+      while (j < json.length && /\s/.test(json[j])) j++
+      const next = json[j] ?? ""
+      if (next === "" || ",}]:".includes(next)) {
+        inString = false
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+function toolCallJsonToValid(text, fix) {
+  if (typeof text !== "string" || !text.includes("<tool_call>")) return text
+  return text.replace(/<tool_call>([\s\S]*?)<\/tool_call>/g, (whole, inner) => {
+    const trimmed = inner.trim()
+    if (!trimmed.startsWith("{")) return whole
+    let parsed
+    let repaired = false
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      try {
+        parsed = JSON.parse(escapeRawQuotesInJson(trimmed))
+        repaired = true
+      } catch {
+        return whole
+      }
+    }
+    const written = typeof parsed?.name === "string" ? parsed.name : ""
+    if (!written) return whole
+    const name = fix ? fix(written) : written
+    if (!name) return whole
+    if (!repaired && name === written) return whole
+    const args = parsed.arguments ?? parsed.parameters ?? parsed.input ?? {}
+    return `<tool_call>\n${JSON.stringify({ name, arguments: args })}\n</tool_call>`
+  })
+}
+
+/**
  * And as its own XML: the tool's name is the outer tag and each argument is a
  * child tag (measured 2026-11-17, codearts/deepseek-v4.1-flash, second turn of
  * an agent loop):
@@ -1756,7 +1831,7 @@ function fixDsmlCompletion(completion, fix) {
   const seen = new Set()
   for (const choice of Array.isArray(completion.choices) ? completion.choices : []) {
     const message = choice?.message
-    if (message && typeof message.content === "string") message.content = fixDsmlNames(xmlCallToDsml(toolCallFnToDsml(antmlToDsml(message.content, fix, seen), fix, seen), fix), fix, false, seen)
+    if (message && typeof message.content === "string") message.content = fixDsmlNames(xmlCallToDsml(toolCallJsonToValid(toolCallFnToDsml(antmlToDsml(message.content, fix, seen), fix, seen), fix), fix), fix, false, seen)
   }
   return completion
 }
@@ -1795,7 +1870,7 @@ function fixDsmlInStream(stream, fix) {
     let touched = false
     for (const choice of Array.isArray(ev?.choices) ? ev.choices : []) {
       if (choice && typeof choice.text === "string") {
-        const next = fixDsmlNames(xmlCallToDsml(toolCallFnToDsml(antmlToDsml(choice.text, fix, seen), fix, seen), fix), fix, true, seen)
+        const next = fixDsmlNames(xmlCallToDsml(toolCallJsonToValid(toolCallFnToDsml(antmlToDsml(choice.text, fix, seen), fix, seen), fix), fix), fix, true, seen)
         if (next !== choice.text) {
           choice.text = next
           touched = true
@@ -1803,7 +1878,7 @@ function fixDsmlInStream(stream, fix) {
       }
       const delta = choice?.delta
       if (delta && typeof delta.content === "string") {
-        const next = fixDsmlNames(xmlCallToDsml(toolCallFnToDsml(antmlToDsml(delta.content, fix, seen), fix, seen), fix), fix, true, seen)
+        const next = fixDsmlNames(xmlCallToDsml(toolCallJsonToValid(toolCallFnToDsml(antmlToDsml(delta.content, fix, seen), fix, seen), fix), fix), fix, true, seen)
         if (next !== delta.content) {
           delta.content = next
           touched = true
@@ -4827,7 +4902,7 @@ export const _internal = {
   PACKAGE_CREDIT_PAGE_URL, OPS_CREDIT_OVERVIEW_URL, OPS_CREDIT_CAMPAIGN_URL,
   toBytes, isBenefitModel, prepareChatBody, dropEmptyAssistantMessages, mergeConsecutiveTurns, joinContent, signedFetch, signedGet,
   TOOL_NAME_LIMIT, cutToolName, shortenToolNames, restoreToolNames, restoreToolNamesInStream,
-  DSML_ALIASES, dsmlNameFix, fixDsmlNames, fixDsmlCompletion, fixDsmlInStream, antmlToDsml, toolCallFnToDsml, xmlCallToDsml,
+  DSML_ALIASES, dsmlNameFix, fixDsmlNames, fixDsmlCompletion, fixDsmlInStream, antmlToDsml, toolCallFnToDsml, toolCallJsonToValid, escapeRawQuotesInJson, xmlCallToDsml,
   parseSseEvents, errorCodeOf, errorMessageOf, isStaleCredential, isRateLimitCode, embeddedErrorStatus, isNotMultimodal, classifyHead,
   eventHasContent, snapshotToDeltaStream, isContentFilterCode, contentRefusalCodeOfEvent, contentRefusalFrames, stopOnContentRefusalStream, contentFilteredResponse,
   peekAnswer, completionFromChunks, createConcurrencyGate, delay, retryDelayMs,

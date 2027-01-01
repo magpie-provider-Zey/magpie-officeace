@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.3.9-local.20270101-r19 — 2027-01-01 码道正文工具调用 JSON 引号未转义的修复（会话停在文本工具调用）
+
+- 现象：Claude Desktop 的 magpie-baizhi 会话在码道 `deepseek-v4.1-flash-1017` 上停在一段正文 `<tool_call>\n{"name":"PowerShell","arguments":{…}}\n</tool_call>`（还多带一个 `</tool_call>`），工具没被执行，要点「继续」才往下走。
+- 实测/根因：码道 deepseek 把工具调用写成正文文本 `<tool_call>{json}</tool_call>`（Hermes 式），magpie 的文本工具调用救援会把它转成真调用（当天该会话成功 41 次，id `call_text_N`）。这次 JSON 里 `-WorkingDirectory "E:\\…"` 的引号没转义，`JSON.parse` 失败（position 371），救援读不出调用，正文原样回到桌面端。
+- `src/codearts/index.mjs`：新增 `escapeRawQuotesInJson` 与 `toolCallJsonToValid`，接进 `fixDsmlCompletion` / `fixDsmlInStream` 的修复链（`toolCallFnToDsml` 之后、`xmlCallToDsml` 之前）；`<tool_call>{…}</tool_call>` 的 JSON 解析失败时把字符串里未转义的引号补成 `\"` 再解析；解析成功且名称不变时原样不动；名称能用 `fix` 解析到 offered 工具时按工具名重写；仍解析不了的原样保留。
+- 测试：`tests/dsml-recovery.test.mjs` 新增 7 条（坏引号修复与内容核对、合法块不动、修不了 / 未提供工具名不动、别名改名、整链 `fixDsmlCompletion`、`escapeRawQuotesInJson`、流式快照 `fixDsmlInStream`）；全量 493 项通过，`scripts/doctor.mjs` 通过 77 失败 0。
+- 文档：`docs/internals.md` 补正文工具调用的实测。
+
 ## 0.3.9-local.20261230-r18 — 2026-12-30 码道非 GLM 模型的工具历史折成文本（修带工具的会话连续 400）
 
 - 现象：Claude Desktop 的长会话经 `group/auto-deepseek-v4-1-flash` 落到 `codearts/deepseek-v4.1-flash-1017` 后每轮 400 `InferHub.ModelArts.81001.400`：`Invalid messages at index 5. Messages with role 'tool' must be a response to a preceding message with 'tool_calls'`；请求是 `/v1/messages` 转 `/v1/chat/completions`，历史里有并行的工具调用（assistant `tool_calls` + role `tool` 回复）。
